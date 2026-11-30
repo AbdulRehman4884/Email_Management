@@ -26,7 +26,9 @@ import { ChatSidebar } from '../components/ChatSidebar';
 import { ChatSearchDialog } from '../components/ChatSearchDialog';
 import { agentApi, agentChatsApi, type AgentChatSummary, type AgentPendingAction } from '../lib/api';
 import { libraryApi } from '../lib/libraryApi';
-import { type AgentStructuredResult, extractCampaignIdFromText, isCapabilitiesText, isCampaignData } from '../lib/agentMessage';
+import { type AgentStructuredResult, type ScheduleChoice, type SenderChoice, extractCampaignIdFromText, isCapabilitiesText, isCampaignData, isNeedsInputResult } from '../lib/agentMessage';
+import { ChatScheduleForm } from '../components/ChatScheduleForm';
+import { ChatSenderForm } from '../components/ChatSenderForm';
 
 // ── Types ──────────────────────────────────────────────────────────────────────
 
@@ -64,6 +66,8 @@ const CHAT_STORAGE_KEY = 'mailflow-agent-chat-v1';
 
 const SUGGESTED_PROMPTS = [
   'Create campaign',
+  // Automations: form leads or campaign follow-ups; the agent asks which one.
+  'Create automation',
   'Show all campaigns',
   'Check SMTP configuration',
   'Show inbox replies',
@@ -108,7 +112,11 @@ function serializeMessages(messages: ChatMessage[]): PersistedChat['messages'] {
   }));
 }
 
-function deserializeMessages(saved: PersistedChat['messages']): ChatMessage[] {
+/**
+ * markInterrupted: a chat whose last message is the user's had its reply cut off (page reload). Not for a chat
+ * another tab just saved — that tab may still be waiting for the reply.
+ */
+function deserializeMessages(saved: PersistedChat['messages'], markInterrupted = true): ChatMessage[] {
   const messages: ChatMessage[] = saved.map((m) => ({
     id: m.id || makeId(m.role),
     role: m.role,
@@ -118,7 +126,7 @@ function deserializeMessages(saved: PersistedChat['messages']): ChatMessage[] {
     navigatePath: m.navigatePath,
   }));
   const last = messages[messages.length - 1];
-  if (last?.role === 'user') {
+  if (markInterrupted && last?.role === 'user') {
     messages.push({
       id: makeId('error'),
       role: 'error',
@@ -518,6 +526,8 @@ export function AgentChat() {
   const [attachedFile, setAttachedFile] = React.useState<File | null>(null);
   /** "Finish the current task first" popup — shown instead of a chat reply. */
   const [busyNotice, setBusyNotice] = React.useState<string | null>(null);
+  /** Bumped after a silent progress check, so the next check is scheduled even when nothing changed. */
+  const [pollTick, setPollTick] = React.useState(0);
 
   const navigate = useNavigate();
   const location = useLocation();
@@ -572,7 +582,7 @@ export function AgentChat() {
       if (e.key !== CHAT_STORAGE_KEY || !e.newValue) return;
       try {
         const saved = JSON.parse(e.newValue) as PersistedChat;
-        setMessages(deserializeMessages(saved.messages ?? []));
+        setMessages(deserializeMessages(saved.messages ?? [], false));
         setSessionId(saved.sessionId);
         setActiveCampaignId(saved.activeCampaignId);
         void loadHistoryRef.current();
@@ -755,10 +765,12 @@ export function AgentChat() {
 
   const appendMessage = React.useCallback(
     (msg: Pick<ChatMessage, 'role' | 'content'> & { structured?: AgentStructuredResult; navigatePath?: string }) => {
-      setMessages((prev) => [
-        ...prev,
-        { ...msg, id: makeId(msg.role), timestamp: new Date() },
-      ]);
+      setMessages((prev) => {
+        // The reply arrived after all: a trailing "interrupted" marker for this request was wrong.
+        const last = prev[prev.length - 1];
+        const base = msg.role !== 'error' && last?.role === 'error' && last.content === INTERRUPTED_REPLY ? prev.slice(0, -1) : prev;
+        return [...base, { ...msg, id: makeId(msg.role), timestamp: new Date() }];
+      });
     },
     [],
   );
@@ -766,9 +778,10 @@ export function AgentChat() {
   // ── Core send (input + chip clicks) ───────────────────────────────────────
 
   const doSend = React.useCallback(
-    async (text: string) => {
+    async (text: string, form?: { schedule?: ScheduleChoice; sender?: SenderChoice }, opts?: { silent?: boolean }) => {
       const trimmed = text.trim();
       if (!trimmed || loading || pendingAction) return;
+      const silent = opts?.silent === true;
       if (trimmed.length > MAX_MESSAGE_LENGTH) {
         appendMessage({
           role: 'error',
@@ -777,21 +790,42 @@ export function AgentChat() {
         return;
       }
 
-      const file = attachedFile;
-      setInput('');
-      setAttachedFile(null);
-      setBusyNotice(null);
-      appendMessage({ role: 'user', content: file ? `📎 ${file.name}\n${trimmed}` : trimmed });
-      setLoading(true);
+      // Silent: the chat checks on the emails by itself — no bubble, no typing dots, the input stays as it is.
+      const file = silent ? null : attachedFile;
+      if (!silent) {
+        setInput('');
+        setAttachedFile(null);
+        setBusyNotice(null);
+        appendMessage({ role: 'user', content: file ? `📎 ${file.name}\n${trimmed}` : trimmed });
+        setLoading(true);
+      }
       if (file) setFileUploading(true);
       const seq = ++requestSeqRef.current;
 
       const result = file
         ? await agentApi.chatWithFile(trimmed, file, sessionId)
-        : await agentApi.chat(trimmed, sessionId);
+        : await agentApi.chat(trimmed, sessionId, form?.schedule, form?.sender);
       if (!mountedRef.current || seq !== requestSeqRef.current) return; // stopped by the user
       setLoading(false);
       setFileUploading(false);
+
+      if (silent) {
+        // A failed check or a still-waiting answer: the progress card is updated and checked again later.
+        const res = result.success ? (result.data.result as AgentStructuredResult | undefined) : undefined;
+        const stillWaiting = !!res && isNeedsInputResult(res) && res.form?.kind === 'progress';
+        if (!result.success || stillWaiting) {
+          if (stillWaiting) {
+            setMessages((prev) => {
+              const last = prev[prev.length - 1];
+              const isCard = !!last?.structured && isNeedsInputResult(last.structured) && last.structured.form?.kind === 'progress';
+              const next: ChatMessage = { id: makeId('assistant'), role: 'assistant', content: res!.message, structured: res!, timestamp: new Date() };
+              return isCard ? [...prev.slice(0, -1), next] : [...prev, next];
+            });
+          }
+          setPollTick((t) => t + 1);
+          return;
+        }
+      }
 
       if (!result.success) {
         // The failed question and its error are not saved (a reload must not keep the red bubble);
@@ -806,7 +840,7 @@ export function AgentChat() {
             content: offline ? `${result.error} Check your internet connection, then press Retry.` : result.error,
             timestamp: new Date(),
             transient: true,
-            retryText: file ? undefined : trimmed,
+            retryText: file || form ? undefined : trimmed,
           }];
         });
         if (file) setAttachedFile(file);
@@ -919,6 +953,15 @@ export function AgentChat() {
   );
 
   const sendMessage = React.useCallback(() => doSend(input), [doSend, input]);
+
+  // Emails still being written after the schedule: check every 5 seconds; the approval card shows up by itself.
+  React.useEffect(() => {
+    const last = messages[messages.length - 1];
+    const s = last?.structured;
+    if (!last || last.role !== 'assistant' || !s || !isNeedsInputResult(s) || s.form?.kind !== 'progress' || loading || pendingAction) return;
+    const timer = window.setTimeout(() => void doSend('status', undefined, { silent: true }), 5000);
+    return () => window.clearTimeout(timer);
+  }, [messages, loading, pendingAction, pollTick, doSend]);
 
   /** Stop: drop the reply of the request in flight and give the chat back right away. */
   const stopRequest = React.useCallback(() => {
@@ -1187,6 +1230,60 @@ export function AgentChat() {
                           Retry
                         </button>
                       )}
+                      {msg.role === 'assistant' &&
+                        i === messages.length - 1 &&
+                        msg.structured &&
+                        isNeedsInputResult(msg.structured) &&
+                        msg.structured.form?.kind === 'schedule' && (
+                          <ChatScheduleForm
+                            form={msg.structured.form}
+                            disabled={interactionDisabled}
+                            onSubmit={(choice, text) => void doSend(text, { schedule: choice })}
+                          />
+                        )}
+                      {msg.role === 'assistant' &&
+                        i === messages.length - 1 &&
+                        msg.structured &&
+                        isNeedsInputResult(msg.structured) &&
+                        msg.structured.form?.kind === 'progress' && (
+                          <div data-testid="emails-progress" className="mt-2 w-full rounded-xl border border-gray-200 bg-white p-3">
+                            <p className="text-xs font-medium text-gray-700">
+                              Writing emails… {msg.structured.form.done} / {msg.structured.form.total}
+                            </p>
+                            <div className="mt-1.5 h-1.5 w-full rounded-full bg-gray-100">
+                              <div
+                                className="h-1.5 rounded-full bg-gray-900 transition-all"
+                                style={{ width: `${msg.structured.form.total ? Math.round((msg.structured.form.done / msg.structured.form.total) * 100) : 0}%` }}
+                              />
+                            </div>
+                          </div>
+                        )}
+                      {msg.role === 'assistant' &&
+                        i === messages.length - 1 &&
+                        msg.structured &&
+                        isNeedsInputResult(msg.structured) &&
+                        msg.structured.form?.kind === 'sender' && (
+                          <ChatSenderForm
+                            disabled={interactionDisabled}
+                            withAliases={msg.structured.form.aliases !== false}
+                            onSubmit={(choice, text) => void doSend(text, { sender: choice })}
+                          />
+                        )}
+                      {msg.role === 'assistant' &&
+                        i === messages.length - 1 &&
+                        msg.structured &&
+                        isNeedsInputResult(msg.structured) &&
+                        msg.structured.back && (
+                          <button
+                            type="button"
+                            data-testid="previous-step"
+                            disabled={interactionDisabled}
+                            className="mt-1.5 inline-flex items-center gap-1 rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-xs font-medium text-gray-700 hover:border-gray-300 hover:text-gray-900 disabled:opacity-50"
+                            onClick={() => void doSend('back')}
+                          >
+                            ← Previous step
+                          </button>
+                        )}
                       {msg.role === 'assistant' && msg.content.trim() && <CopyReplyButton text={msg.content} />}
                       {msg.role === 'error' && msg.retryText && (
                         <button

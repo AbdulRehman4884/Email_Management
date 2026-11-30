@@ -35,7 +35,8 @@ import { pendingActionService } from "../services/pendingAction.service.js";
 import { toolExecutionService } from "../services/toolExecution.service.js";
 import { planExecutionService } from "../services/planExecution.service.js";
 import { auditLogService } from "../services/auditLog.service.js";
-import { asSessionId } from "../types/common.js";
+import { asSessionId, type AuthContext } from "../types/common.js";
+import { startWhenWritten } from "../services/campaignCreationJob.service.js";
 import { isCrmTool } from "../lib/crmArgs.js";
 import { isCrmWriteTool } from "../lib/crmActions.js";
 import { formatCrmResult } from "../lib/crmFormatters.js";
@@ -45,6 +46,7 @@ import type { PlanStepResult } from "../lib/planTypes.js";
 import { isLeadGenTool } from "../lib/leadgenArgs.js";
 import { formatLeadGenResult } from "../lib/leadgenFormatters.js";
 import { humanizeToolError } from "../graph/nodes/finalResponse.node.js";
+import { scheduleChoiceSchema, senderChoiceSchema } from "../lib/campaignScheduleForm.js";
 
 // ── Request schemas ───────────────────────────────────────────────────────────
 
@@ -55,6 +57,10 @@ const chatBodySchema = z.object({
   sessionId: z.string().uuid("sessionId must be a valid UUID").optional(),
   /** Browser IANA timezone (e.g. Asia/Karachi), used for lead search schedules. */
   timezone:  z.string().max(64).regex(/^[A-Za-z_]+(\/[A-Za-z0-9_+-]+)*$/).optional(),
+  /** The schedule box's choices (campaign creation, schedule step). */
+  schedule:  scheduleChoiceSchema.optional(),
+  /** The sender box's choices (campaign creation, email account step). */
+  sender:    senderChoiceSchema.optional(),
 });
 
 const actionBodySchema = z.object({
@@ -80,7 +86,7 @@ export async function chat(
       throw new ValidationError(reason, flat);
     }
 
-    const { message, sessionId: providedSessionId, timezone } = parsed.data;
+    const { message, sessionId: providedSessionId, timezone, schedule, sender } = parsed.data;
     const authContext = req.authContext!;
     const sessionId  = asSessionId(providedSessionId ?? randomUUID());
     const ctx        = {
@@ -114,6 +120,8 @@ export async function chat(
       rawToken:  authContext.rawToken,
       messages:  [],
       ...(timezone ? { clientTimezone: timezone } : {}),
+      ...(schedule ? { scheduleChoice: schedule } : {}),
+      ...(sender ? { senderChoice: sender } : {}),
       ...(pendingCsvFile ? { pendingCsvFile } : {}),
     } satisfies Partial<AgentGraphStateType>);
 
@@ -228,6 +236,29 @@ export async function confirm(
       return;
     }
 
+    // ── Chat campaign creation: confirmed while its emails are still being written ──
+    // The run starts the campaign itself when the last email is saved; the user does not wait.
+    const { writingJobKey, ...storedArgs } = (action.toolArgs ?? {}) as Record<string, unknown>;
+    if (
+      action.toolName === "start_campaign" &&
+      typeof writingJobKey === "string" &&
+      writingJobKey.startsWith(`campaign-creation:${authContext.userId}:`) &&
+      authContext.rawToken
+    ) {
+      const later = await startWhenWritten(writingJobKey, { userId: authContext.userId, rawToken: authContext.rawToken } as AuthContext);
+      if (later.when === "later") {
+        await pendingActionService.markExecuted(action.id);
+        auditLogService.pendingActionExecuted(
+          { userId: authContext.userId as string, sessionId: action.sessionId as string },
+          { pendingActionId: action.id, intent: action.intent, toolName: action.toolName, success: true },
+        );
+        sendSuccess(res, {
+          response: `Confirmed ✔ — **${later.done}/${later.total}** emails are written. The rest are being written in the background, and the campaign starts by itself as soon as every email is saved. You don't need to wait here; you can follow it on the Campaigns page.`,
+        });
+        return;
+      }
+    }
+
     // ── Single-step execution (existing path) ─────────────────────────────────
 
     // Construct minimal execution state from the stored action
@@ -242,7 +273,7 @@ export async function confirm(
       agentDomain:      undefined,
       llmExtractedArgs: undefined,
       toolName:         action.toolName,
-      toolArgs:         action.toolArgs,
+      toolArgs:         storedArgs,
       toolResult:       undefined,
       requiresApproval: false,
       pendingActionId:  action.id,
@@ -290,6 +321,8 @@ export async function confirm(
       campaignCreation:            undefined,
       automationFlow:              undefined,
       clientTimezone:              undefined,
+      scheduleChoice:              undefined,
+      senderChoice:                undefined,
       pendingSmtpSelectionAction:  undefined,
       smtpProfileChoices:          undefined,
       extractedRecipients:         undefined,

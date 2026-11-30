@@ -16,6 +16,8 @@ export type CampaignCreationStep =
   | "name"
   | "file"
   | "purpose"
+  | "instructions"
+  | "subject_instructions"
   | "sender"
   | "generating"
   | "review"
@@ -24,6 +26,8 @@ export type CampaignCreationStep =
   | "template_review"
   | "smtp"
   | "schedule"
+  // The schedule is set but emails are still being written: the approval follows when they are done.
+  | "waiting"
   // "Generate personalized emails" (lib/personalizeEmailsFlow.ts)
   | "pick_campaign"
   | "p_mode"
@@ -33,6 +37,18 @@ export type CampaignCreationStep =
   | "p_length"
   | "p_breakup"
   | "p_short";
+
+/** The master writing instruction, read once: the structure every email follows and its length / paragraphs. */
+export interface WritingInstructions {
+  /** The user's words. */
+  text: string;
+  /** The structure, as steps the writer follows ("1. the industry's real problem ... 2. ..."). */
+  structure: string;
+  paragraphs?: { min: number; max: number };
+  words?: { min: number; max: number };
+  /** The user asks for KPIs / percentages as proposed targets (allowed, framed as targets — never as results). */
+  targetNumbers?: boolean;
+}
 
 /** The writing choices of "Generate personalized emails" (keys match the generate_personalized_emails tool's values). */
 export interface PersonalizeSettings {
@@ -70,6 +86,23 @@ export interface CampaignCreationState {
   personalize?: PersonalizeSettings;
   name?: string;
   purpose?: string;
+  /**
+   * The user's one master writing instruction (structure, tone, length), asked once after the purpose. Every email is
+   * written to it from the start and the template step is skipped. "default" = not set (the template step stays).
+   */
+  instructions?: WritingInstructions;
+  /** The instruction question was answered (default included). */
+  instructionsAsked?: boolean;
+  /** The user's own words on how subject lines should be (asked once after the email instructions; unset = default). */
+  subjectInstructions?: string;
+  subjectAsked?: boolean;
+  /**
+   * The emails are written in the background (after the template is approved) while the user picks the sender and
+   * the schedule; each one is saved to the draft campaign as soon as it is written.
+   */
+  background?: boolean;
+  /** Waiting step: what the approval will say once every email is written. */
+  pendingFinish?: { sendText: string; details?: string[] };
   /** First name that signs every email. */
   senderName?: string;
   /** Where the flow goes when the background run (writing / rewriting) is done. */
@@ -82,6 +115,10 @@ export interface CampaignCreationState {
   campaignId?: string;
   smtpChoices?: Array<{ id: number; fromEmail: string; fromName?: string }>;
   smtpSettingsId?: number;
+  /** Several accounts chosen in the sender box (sends rotate; the first is smtpSettingsId). */
+  smtpSettingIds?: number[];
+  /** Only these sending aliases of the chosen accounts; absent / empty = every active alias. */
+  aliasIds?: number[];
   saved?: { added: number; rejected: number; failedEmails: number };
   atIso: string;
 }

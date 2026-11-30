@@ -29,10 +29,11 @@ import { mcpClientService } from "../services/mcpClient.service.js";
 import { getOpenAIService } from "../services/openai.service.js";
 import {
   COLUMN_READER_PROMPT,
+  INSTRUCTIONS_PROMPT,
   SCHEDULE_PARSE_PROMPT,
   TEMPLATE_SUGGEST_PROMPT,
 } from "../prompts/campaignCreation.prompt.js";
-import { guessLayout, layoutFromLlm, recipientsFromTable, type CampaignRecipient } from "./campaignCreationTable.js";
+import { guessLayout, layoutFromLlm, recipientKey, recipientsFromTable, type CampaignRecipient } from "./campaignCreationTable.js";
 import {
   BODY_PLACEHOLDER,
   CAMPAIGN_CATEGORIES,
@@ -42,7 +43,9 @@ import {
   type CampaignTemplate,
 } from "./campaignTemplates.js";
 import {
+  attachCampaign,
   cancelRun,
+  currentJob,
   deleteJob,
   isRunningHere,
   jobKey,
@@ -54,9 +57,11 @@ import {
   type CreationJob,
   type GeneratedEmail,
 } from "../services/campaignCreationJob.service.js";
-import { liveCampaignCreation, type CampaignCreationState } from "./campaignCreationContext.js";
+import { liveCampaignCreation, type CampaignCreationState, type WritingInstructions } from "./campaignCreationContext.js";
 import { createLogger } from "./logger.js";
-import { handlePersonalizeStep, personalizeBrief, savePersonalized, settingsLine } from "./personalizeEmailsFlow.js";
+import { scheduleLines, scheduleUpdateArgs, type ScheduleForm } from "./campaignScheduleForm.js";
+import { CTAS, handlePersonalizeStep, MODES, personalizeBrief, savePersonalized, SEQUENCES, settingsLine, TONES } from "./personalizeEmailsFlow.js";
+import { BACK_REPLY, CANCEL_REPLY, KEEP_REPLY, NUMBER_REPLY, understandReply, type StepGuide } from "./replyUnderstanding.js";
 import { resolveToolArgs } from "./toolArgResolver.js";
 
 const log = createLogger("campaignCreationFlow");
@@ -68,6 +73,12 @@ type Obj = Record<string, unknown>;
 export type Patch = Partial<AgentGraphStateType>;
 
 const CANCEL_RE = /^(cancel|stop|abort|exit|quit|band karo|band kr do|chhoro|chodo|rehne do|cancel kar do|cancel kr do)\b/i;
+/** "back" / "previous step" / "peeche jao": one step back. */
+export const BACK_RE = /^(?:go\s+)?back(?:\s+(?:one\s+step|a\s+step))?$|^previous(?:\s+step)?$|^(?:peeche|piche|wapas|wapis)(?:\s+(?:jao|jaao|chalo|ja))?$|^(?:pichla|pichle|pehle\s+wala|pehla\s+wala)\s+step(?:\s+(?:pa|par|pe))?(?:\s+(?:jao|jaao|chalo|ja))?$/i;
+/** After going back: keep the answer already given and move on. */
+export const KEEP_RE = /^(?:keep(?:\s+it)?|same|next|continue|aage|yehi|yahi|wahi|wohi|theek\s+hai|thik\s+hai)$/i;
+/** Steps the user can go back from (the draft is created at "schedule"; "generating" is not an answer). */
+const BACK_STEPS = new Set<CampaignCreationState["step"]>(["file", "purpose", "instructions", "subject_instructions", "sender", "review", "template_category", "template_pick", "template_review", "smtp"]);
 const APPROVE_RE =
   /^(approve|approved|ok|okay|yes|yep|sure|confirm|looks good|good|great|perfect|theek|thik|theek hai|sahi|sahi hai|done|next|continue|go ahead|haan|han|ji)\b/i;
 /** "upload again", "new file", "file dobara bhejta hun" — a corrected recipient file follows. */
@@ -111,12 +122,219 @@ function fromLlm(state: AgentGraphStateType): Record<string, unknown> {
   return resolveToolArgs("create_campaign", { extractedArgs: state.llmExtractedArgs, activeCampaignId: state.activeCampaignId }) as Record<string, unknown>;
 }
 
+const EDIT_IN_CAMPAIGNS =
+  "Seeing or changing the emails in chat: each email is saved to the draft campaign as soon as it is written; it is seen and changed on the Campaigns page.";
+
+/** What each step asks and which replies it takes (the user may answer in their own words, any language). */
+function campaignGuide(ctx: CampaignCreationState): StepGuide | undefined {
+  const personalize = ctx.kind === "personalize";
+  const back = !personalize && BACK_STEPS.has(ctx.step) ? [BACK_REPLY] : [];
+  const flow = personalize ? "personalized emails" : "campaign creation";
+  const base = { flow, step: ctx.step };
+  const tail = [...back, CANCEL_REPLY];
+  const keep = (has: unknown) => (has ? [KEEP_REPLY] : []);
+  const list = (choices: Array<{ label: string; text?: string }>) => choices.map((c) => ({ label: c.label, ...(c.text ? { description: c.text } : {}) }));
+  const yesNo = ["yes — yes", "no — no", "skip — use the default (no)", CANCEL_REPLY];
+
+  switch (ctx.step) {
+    case "name":
+      return {
+        ...base,
+        question: "What should the campaign be called?",
+        replies: ["<only the campaign name> — the name itself, without words around it like \"iska naam ... rakh do\" or \"call it\"", ...keep(ctx.name), CANCEL_REPLY],
+      };
+    case "file":
+      return {
+        ...base,
+        question: "Upload the recipient file with the 📎 button (.csv, .xlsx or .xls). Any layout works.",
+        replies: [...keep(ctx.file), ...tail],
+        notPossible: ["Typing the recipients in the chat: the recipients come from an uploaded file (📎 button)."],
+      };
+    case "purpose":
+      return {
+        ...base,
+        question: "What is this campaign for, and what do you offer? (used to write each person's email)",
+        replies: ["<their answer, unchanged> — the purpose / offer in their own words", ...keep(ctx.purpose), ...tail],
+      };
+    case "instructions":
+      return {
+        ...base,
+        question: "How should every email be written (structure, tone, length)? One instruction for all prospects; the AI adapts it to each prospect's industry.",
+        replies: [
+          "<their instructions, unchanged> — how the emails should be built, in their own words",
+          "default — use the standard style (a template can be picked later)",
+          ...keep(ctx.instructionsAsked),
+          ...tail,
+        ],
+      };
+    case "subject_instructions":
+      return {
+        ...base,
+        question: "How should the subject lines be? One instruction for all prospects, or default.",
+        replies: [
+          "<their subject instructions, unchanged> — how the subject lines should be, in their own words",
+          "default — the standard subject style",
+          ...keep(ctx.subjectAsked),
+          ...tail,
+        ],
+      };
+    case "sender":
+      return {
+        ...base,
+        question: "What name should sign the emails (exactly as it should appear under the sign-off)?",
+        replies: ["<the name, unchanged> — a person's name or a company name, e.g. \"Your Name\" or \"Your Company Name\"", ...tail],
+      };
+    case "review":
+      return {
+        ...base,
+        question: "Here are the written emails (numbered by recipient). Approve them, look at one, or say what to change.",
+        replies: [
+          "approve — the emails are fine, go on (agreement or praise counts)",
+          "show all — list every recipient",
+          "show <N> — show recipient N's full email",
+          "regenerate <N> — write recipient N's email again",
+          "<N>: <change> — change only recipient N's email, e.g. \"3: make it shorter\"",
+          ...(canReupload(ctx) ? ["upload again — they will send a corrected recipient file"] : []),
+          "<the change> — one change for EVERY email, e.g. \"make them more formal\" (only when they clearly ask to change all emails)",
+          ...tail,
+        ],
+        notPossible: [
+          personalize
+            ? "Templates: there is no template step here; approve saves these emails."
+            : "Choosing a template now: templates come right after approve.",
+        ],
+      };
+    case "template_category":
+      return {
+        ...base,
+        question: "What is this campaign related to? (picks the template ideas)",
+        choices: CAMPAIGN_CATEGORIES.map((c) => ({ label: c })),
+        replies: [NUMBER_REPLY, "<their own category> — a category that is not in the list", ...tail],
+      };
+    case "template_pick":
+      return {
+        ...base,
+        question: "Pick a template (a writing structure for every email), or describe their own structure.",
+        choices: (ctx.templateChoices ?? []).map((t) => ({ label: t.name, ...(t.reason ? { description: t.reason } : {}) })),
+        replies: [
+          NUMBER_REPLY,
+          "<number> but <change> — that template with a change, e.g. \"2 but shorter\"",
+          "<their own structure> — how each email should be built, in their words",
+          ...tail,
+        ],
+      };
+    case "template_review":
+      return {
+        ...base,
+        question: "The template is applied (preview shown). Approve, change the structure, or pick another template number.",
+        choices: (ctx.templateChoices ?? []).map((t) => ({ label: t.name })),
+        replies: [
+          "approve — the template is fine, go on (agreement or praise counts)",
+          NUMBER_REPLY.replace("that option", "another template"),
+          "<the change> — a change to the structure",
+          ...tail,
+        ],
+      };
+    case "smtp":
+      return {
+        ...base,
+        question: "Which email account should send the campaign? (the box below can pick several)",
+        choices: (ctx.smtpChoices ?? []).map((c) => ({ label: c.fromEmail })),
+        replies: [NUMBER_REPLY, "<the email address> — that account", ...tail],
+        notPossible: [EDIT_IN_CAMPAIGNS],
+      };
+    case "schedule":
+      return {
+        ...base,
+        question: "When should the campaign be sent? (the box below sets start, speed, days, hours and stop)",
+        replies: ["now — send as soon as they confirm", "<date and time, in their words> — e.g. \"tomorrow 10am\"", CANCEL_REPLY],
+        notPossible: ["Going back: the draft campaign is already saved; earlier answers are changed on the Campaigns page.", EDIT_IN_CAMPAIGNS],
+      };
+    case "pick_campaign":
+      return {
+        ...base,
+        question: "Which campaign's emails should be personalized?",
+        choices: (ctx.campaignChoices ?? []).map((c) => ({ label: c.name, description: c.status })),
+        replies: [NUMBER_REPLY, "<the campaign name> — that campaign", CANCEL_REPLY],
+      };
+    case "p_mode":
+      return { ...base, question: "Writing mode?", choices: list(MODES), replies: [NUMBER_REPLY, "skip — the default (1)", CANCEL_REPLY] };
+    case "p_tone":
+      return { ...base, question: "Tone: whose voice?", choices: list(TONES), replies: [NUMBER_REPLY, "skip — the default (1)", CANCEL_REPLY] };
+    case "p_cta":
+      return { ...base, question: "Call to action: how should each email end?", choices: list(CTAS), replies: [NUMBER_REPLY, "skip — the default (1)", CANCEL_REPLY] };
+    case "p_sequence":
+      return { ...base, question: "Sequence type?", choices: list(SEQUENCES), replies: [NUMBER_REPLY, "skip — the default (1)", CANCEL_REPLY] };
+    case "p_length":
+      return {
+        ...base,
+        question: "How many emails per recipient: 1 (one email), 3 (first + 2 follow-ups) or 4 (first + 3 follow-ups)?",
+        replies: ["1 — one email", "3 — three emails", "4 — four emails", CANCEL_REPLY],
+        notPossible: ["Other counts (2, 5, ...): only 1, 3 or 4 emails."],
+      };
+    case "p_breakup":
+      return { ...base, question: "Should the last follow-up be a polite \"breakup\" email (closes the loop, no pressure)?", replies: yesNo };
+    case "p_short":
+      return { ...base, question: "Keep the emails extra short?", replies: yesNo };
+    default:
+      return undefined;
+  }
+}
+
 export async function handleCampaignCreation(state: AgentGraphStateType): Promise<Patch> {
+  const out = await handleStep(state);
+  return withProgress(out, state);
+}
+
+/** 📨 how many emails are ready; added under every question while they are written in the background. */
+function progressLine(job: CreationJob): string {
+  const total = job.recipients.length;
+  const ok = Object.values(job.results).filter((e) => !e.error && e.body).length;
+  const failed = Object.values(job.results).filter((e) => e.error).length;
+  if (job.status === "running" || job.status === "ready") {
+    return `📨 **${ok}/${total} emails ready** — still writing in the background; each one is saved to the draft campaign as soon as it is written. Just continue.`;
+  }
+  return `📨 **All ${total} emails are written** — ${ok} saved to the draft campaign${failed ? `, ${failed} need review (not saved)` : ""}.`;
+}
+
+async function withProgress(out: Patch, state: AgentGraphStateType): Promise<Patch> {
+  const ctx = out.campaignCreation;
+  if (!ctx?.background || ctx.step === "waiting" || typeof out.formattedResponse !== "string") return out;
+  const key = jobKey(String(state.userId ?? "unknown"), String(state.sessionId ?? "unknown"));
+  const job = await currentJob(key);
+  if (!job) return out;
+  // The agent restarted during the run: the writing goes on.
+  const auth = authOf(state);
+  if (job.status === "running" && !isRunningHere(key) && auth) startRun(key, job, auth);
+  try {
+    const env = JSON.parse(out.formattedResponse) as Obj;
+    if (env.status !== "needs_input" || typeof env.message !== "string") return out;
+    env.message = `${env.message}\n\n${progressLine(job)}`;
+    return { ...out, formattedResponse: JSON.stringify(env) };
+  } catch {
+    return out;
+  }
+}
+
+async function handleStep(state: AgentGraphStateType): Promise<Patch> {
   const ctx = liveCampaignCreation(state.campaignCreation);
-  const msg = state.userMessage.trim();
+  let msg = state.userMessage.trim();
   const key = jobKey(String(state.userId ?? "unknown"), String(state.sessionId ?? "unknown"));
 
   if (!ctx) return start(state);
+
+  // The user's own words → the reply this step understands. A file, the schedule box or the sender box is an answer already.
+  const answered = !!state.pendingCsvFile || !!state.scheduleChoice || !!state.senderChoice;
+  const clear =
+    CANCEL_RE.test(msg) || BACK_RE.test(msg) || KEEP_RE.test(msg) || (APPROVE_RE.test(msg) && msg.length <= 30);
+  const guide = answered || clear ? undefined : campaignGuide(ctx);
+  if (guide) {
+    const understood = await understandReply(guide, msg);
+    if (understood?.kind === "say") {
+      return ctx.step === "schedule" ? askSchedule(state, ctx, understood.message) : ctx.step === "smtp" ? askSender(ctx, understood.message) : reply(ctx, understood.message);
+    }
+    if (understood?.kind === "reply") msg = understood.text;
+  }
 
   if (CANCEL_RE.test(msg) && msg.length <= 40 && !state.pendingCsvFile) {
     cancelRun(key);
@@ -142,8 +360,10 @@ export async function handleCampaignCreation(state: AgentGraphStateType): Promis
       const answered = await handlePersonalizeStep(state, ctx, key, msg);
       if (answered) return answered;
     }
-    // A corrected file sent before the template step replaces the recipients.
-    if (state.pendingCsvFile && ctx.kind !== "personalize" && (ctx.step === "purpose" || ctx.step === "sender" || ctx.step === "review")) {
+    if (ctx.kind !== "personalize" && !state.pendingCsvFile && BACK_RE.test(msg)) return await goBack(state, ctx, key);
+    // A corrected file sent before the emails are written in the background replaces the recipients.
+    const beforeWriting = ["purpose", "instructions", "subject_instructions", "sender", "review", "template_category", "template_pick", "template_review"].includes(ctx.step);
+    if (state.pendingCsvFile && ctx.kind !== "personalize" && !ctx.background && beforeWriting) {
       return await receivedFile(state, ctx, key);
     }
     switch (ctx.step) {
@@ -153,6 +373,10 @@ export async function handleCampaignCreation(state: AgentGraphStateType): Promis
         return await receivedFile(state, ctx, key);
       case "purpose":
         return await receivedPurpose(state, ctx, key, msg);
+      case "instructions":
+        return await receivedInstructions(state, ctx, key, msg);
+      case "subject_instructions":
+        return await receivedSubjectInstructions(state, ctx, key, msg);
       case "sender":
         return await receivedSender(state, ctx, key, msg);
       case "generating":
@@ -169,6 +393,8 @@ export async function handleCampaignCreation(state: AgentGraphStateType): Promis
         return await choseSmtp(state, ctx, key, msg);
       case "schedule":
         return await chosenSchedule(state, ctx, key, msg);
+      case "waiting":
+        return await finishWhenReady(state, ctx, key, ctx.pendingFinish?.sendText ?? "now, as soon as you confirm", ctx.pendingFinish?.details);
       default:
         return reply(ctx, "Please answer the last question, or say **cancel** to stop.");
     }
@@ -180,8 +406,10 @@ export async function handleCampaignCreation(state: AgentGraphStateType): Promis
 
 // ── Replies ──────────────────────────────────────────────────────────────────
 
-function needsInput(message: string): string {
-  return JSON.stringify({ status: "needs_input", intent: "create_campaign", message });
+/** `back: true` → the chat shows a "Previous step" button under the question. */
+function needsInput(message: string, ctx?: CampaignCreationState, form?: Obj): string {
+  const back = ctx && ctx.kind !== "personalize" && BACK_STEPS.has(ctx.step);
+  return JSON.stringify({ status: "needs_input", intent: "create_campaign", message, ...(form ? { form } : {}), ...(back ? { back: true } : {}) });
 }
 
 export function reply(ctx: CampaignCreationState, message: string, extra: Patch = {}): Patch {
@@ -189,7 +417,7 @@ export function reply(ctx: CampaignCreationState, message: string, extra: Patch 
     intent: "create_campaign",
     toolName: undefined,
     toolArgs: {},
-    formattedResponse: needsInput(message),
+    formattedResponse: needsInput(message, ctx),
     campaignCreation: { ...ctx, atIso: new Date().toISOString() },
     ...extra,
   };
@@ -262,7 +490,10 @@ function start(state: AgentGraphStateType): Patch {
   const llmName = fromLlm(state).name;
   // The words the user typed win over the LLM's reading of the name.
   const typed = campaignNameAndTopic(state.userMessage);
-  const named = typed.name || (typeof llmName === "string" && llmName.trim()) || undefined;
+  // The LLM's name only when the user actually gave one ("named X", "name: X", "naam X", a quoted name):
+  // "compaign create krni ha yar" is the request, never the name — then the name is asked.
+  const gaveName = /\b(named|called|name|naam|titled?)\b|["“”']/i.test(state.userMessage);
+  const named = typed.name || (gaveName && typeof llmName === "string" && llmName.trim()) || undefined;
   if (named && named.length <= 255) {
     const topic = typed.topic ? `Topic: **${typed.topic}**.\n\n` : "";
     return reply(
@@ -291,15 +522,19 @@ export function clearOtherFlows(): Patch {
 }
 
 function askedName(ctx: CampaignCreationState, msg: string): Patch {
+  if (KEEP_RE.test(msg) && ctx.name) return reply({ ...ctx, step: "file" }, fileAgainQuestion(ctx));
   const name = msg.replace(/^["“']|["”']$/g, "").trim();
   if (!name) return reply(ctx, "**What should the campaign be called?**");
   if (name.length > 255) return reply(ctx, `That name is ${name.length} characters long. Please use at most 255 characters.`);
-  return reply({ ...ctx, step: "file", name }, `Campaign name: **${name}**.\n\n${FILE_QUESTION}`);
+  return reply({ ...ctx, step: "file", name }, `Campaign name: **${name}**.\n\n${fileAgainQuestion(ctx)}`);
 }
 
 async function receivedFile(state: AgentGraphStateType, ctx: CampaignCreationState, key: string): Promise<Patch> {
   const file = state.pendingCsvFile;
-  if (!file) return reply(ctx, `I need the file to continue.\n\n${FILE_QUESTION}`);
+  if (!file && ctx.file && KEEP_RE.test(state.userMessage.trim()) && (await loadJob(key))?.recipients.length) {
+    return reply({ ...ctx, step: "purpose" }, purposeAgainQuestion(ctx));
+  }
+  if (!file) return reply(ctx, `I need the file to continue.\n\n${fileAgainQuestion(ctx)}`);
   const consumed: Patch = { pendingCsvFile: undefined, pendingCsvData: undefined };
   const auth = authOf(state);
   if (!auth) return reply(ctx, "Please sign in again — I could not read the file.", consumed);
@@ -361,6 +596,11 @@ async function receivedFile(state: AgentGraphStateType, ctx: CampaignCreationSta
     `- **${summary.withLinks}** recipients have links to research: ${count("website")} websites, ${count("job_post")} job posts, ${count("linkedin")} LinkedIn, ${count("other")} other`,
   ].filter(Boolean);
 
+  // A corrected file at the template steps: the chosen template is tried again on the new rows (new samples).
+  if (ctx.kind !== "personalize" && ctx.template && ctx.purpose && ctx.senderName && !ctx.background) {
+    const tried = await applyTemplate(state, { ...ctx, file: summary }, key, ctx.template);
+    return { ...tried, ...consumed, formattedResponse: prependMessage(tried.formattedResponse, lines.join("\n")) };
+  }
   // A corrected file sent after the emails were written (a run already happened): same purpose and sender, write again right away.
   const sender = ctx.senderName ?? state.senderDefaults?.fromName?.trim();
   if (ctx.afterRun && ctx.purpose && sender) {
@@ -399,23 +639,186 @@ function prependMessage(formatted: unknown, intro: string): string {
   return JSON.stringify({ ...parsed, message: `${intro}\n\n${parsed.message ?? ""}` });
 }
 
+// ── Back: one step back, the earlier answer can be kept ──────────────────────
+
+const KEEP_HINT = "say **keep** to keep it";
+
+function fileAgainQuestion(ctx: CampaignCreationState): string {
+  if (!ctx.file) return FILE_QUESTION;
+  return `You uploaded **${ctx.file.fileName}** (**${ctx.file.recipients}** recipients). Send another file with the 📎 button to replace it, or ${KEEP_HINT}.`;
+}
+
+function purposeAgainQuestion(ctx: CampaignCreationState): string {
+  const now = ctx.purpose ? `\n\nNow: *"${ctx.purpose.slice(0, 300)}"* — type a new one, or ${KEEP_HINT}.` : "";
+  return `**What is this campaign for, and what do you offer?**${now}`;
+}
+
+async function goBack(state: AgentGraphStateType, ctx: CampaignCreationState, key: string): Promise<Patch> {
+  const back = (step: CampaignCreationState["step"], text: string, more: Partial<CampaignCreationState> = {}) =>
+    reply({ ...ctx, ...more, step }, `Back one step.\n\n${text}`);
+  switch (ctx.step) {
+    case "name":
+      return reply(ctx, "This is the first step, there is nothing before it. **What should the campaign be called?** (or say **cancel**)");
+    case "file":
+      return back("name", `**What should the campaign be called?**${ctx.name ? ` Now: **${ctx.name}** — type a new name, or ${KEEP_HINT}.` : ""}`);
+    case "purpose":
+      return back("file", fileAgainQuestion(ctx));
+    case "instructions":
+      return back("purpose", purposeAgainQuestion(ctx));
+    case "subject_instructions":
+      return back("instructions", instructionsAgainQuestion(ctx));
+    case "sender":
+      if (ctx.subjectAsked && ctx.kind !== "personalize") {
+        return back("subject_instructions", `${SUBJECT_QUESTION}${ctx.subjectInstructions ? `\n\nNow: *"${ctx.subjectInstructions.slice(0, 300)}"* — type new ones, or ${KEEP_HINT}.` : ""}`);
+      }
+      return ctx.instructionsAsked && ctx.kind !== "personalize" ? back("instructions", instructionsAgainQuestion(ctx)) : back("purpose", purposeAgainQuestion(ctx));
+    case "generating":
+      return reply(ctx, "I'm writing the emails right now. Wait until they are done (send any message to see the progress), then you can go back — or say **cancel** to stop.");
+    case "review":
+      if (ctx.instructionsAsked && ctx.kind !== "personalize") {
+        return back("instructions", `${instructionsAgainQuestion(ctx)}\n\nNew instructions write all emails again; **keep** goes back to the emails you have.`);
+      }
+      return back("purpose", `${purposeAgainQuestion(ctx)}\n\nA new purpose writes all emails again; **keep** goes back to the emails you have.`);
+    case "template_category": {
+      const job = await loadJob(key);
+      if (!job) return done("I lost this campaign's data (it may have expired). Say **create campaign** to start again.");
+      return back("review", reviewText(job, "Your emails:", ctx));
+    }
+    case "template_pick":
+      return back("template_category", categoryQuestion(ctx));
+    case "template_review":
+      return back("template_pick", `${templateList(ctx.category ?? "Other", ctx.templateChoices ?? DEFAULT_TEMPLATES)}\n\nThe emails now follow **${ctx.template?.name ?? "the template"}**; another choice rewrites them again.`);
+    case "smtp":
+      if (ctx.background) {
+        return askSender(ctx, `The emails are already being written with **${ctx.template?.name ?? "the template"}**, so the template can't change now (say **cancel** to start again).\n\n${senderQuestion("this campaign")}`);
+      }
+      if (!ctx.template) return back("template_pick", templateList(ctx.category ?? "Other", ctx.templateChoices ?? DEFAULT_TEMPLATES));
+      return back("template_review", await templatePreview(key, ctx.template));
+    case "waiting":
+      return reply(ctx, "The schedule is saved and the emails are being written; the confirmation comes next. Say **cancel** to stop (the draft campaign stays).");
+    case "schedule":
+      return askSchedule(
+        state,
+        ctx,
+        `The draft campaign **${ctx.name ?? ""}** is already created with its recipients, so the earlier steps can't be changed from here. Edit it on the Campaigns page, or set when it should be sent below.\n\n${SCHEDULE_QUESTION}`,
+      );
+    default:
+      return reply(ctx, "Please answer the last question, or say **cancel** to stop.");
+  }
+}
+
 // ── Step 4: research + write (background) ────────────────────────────────────
 
 async function receivedPurpose(state: AgentGraphStateType, ctx: CampaignCreationState, key: string, msg: string): Promise<Patch> {
+  if (KEEP_RE.test(msg) && ctx.purpose) {
+    // Emails already written for this purpose: back to them, nothing is written again.
+    const job = ctx.afterRun ? await loadJob(key) : undefined;
+    if (job && Object.keys(job.results).length > 0) return reply({ ...ctx, step: "review" }, reviewText(job, "Purpose kept. Your emails:", ctx));
+    msg = ctx.purpose;
+  }
   if (msg.length < 3) return reply(ctx, "Please tell me in a sentence what this campaign is for and what you offer.");
-  const purpose = /^skip$/i.test(msg) ? `Inferred from the campaign name "${ctx.name ?? ""}"` : msg.slice(0, 1000);
-  const sender = state.senderDefaults?.fromName?.trim();
+  const purpose = /^skip$/i.test(msg) ? `Inferred from the campaign name "${ctx.name ?? ""}"` : msg.slice(0, 4000);
+  // Once per campaign: the master writing instruction every email follows (personalize has its own settings).
+  if (ctx.kind !== "personalize" && !ctx.instructionsAsked) return reply({ ...ctx, step: "instructions", purpose }, INSTRUCTIONS_QUESTION);
+  return senderOrWrite(state, { ...ctx, purpose }, key);
+}
+
+/** The sender's name (asked when the account has none), then the emails are written. */
+async function senderOrWrite(state: AgentGraphStateType, ctx: CampaignCreationState, key: string): Promise<Patch> {
+  const purpose = ctx.purpose ?? "";
+  const sender = state.senderDefaults?.fromName?.trim() || ctx.senderName;
   // Every email is signed by a person: ask for the name when the account has none.
   if (!sender) {
-    return reply({ ...ctx, step: "sender", purpose }, "**What first name should sign the emails?** (e.g. *Bassam*)");
+    return reply({ ...ctx, step: "sender", purpose }, "**What name should sign the emails?** Exactly as it should appear under the sign-off (e.g. *Your Name* or *Your Company Name*).");
   }
-  return startGeneration(state, { ...ctx, purpose, senderName: sender }, key);
+  if (ctx.kind === "personalize") return startGeneration(state, { ...ctx, purpose, senderName: sender }, key);
+  return reply({ ...ctx, step: "template_category", purpose, senderName: sender }, categoryQuestion(ctx));
+}
+
+export const INSTRUCTIONS_QUESTION = [
+  "**How should every email be written?** Give me your instructions once — structure, tone, length. For example:",
+  "*One paragraph: a real problem of their industry, how our service solves it, the value for them, then ask for a short call.*",
+  "",
+  "I'll read every row, work out each prospect's industry and its real challenges, and adapt your instructions to each company — one file can mix any industries.",
+  "Write as much as you like — I follow all of it. Or reply **default** to use my standard style.",
+].join("\n");
+
+const DEFAULT_INSTRUCTIONS_RE = /^(default|standard|skip|no|none|nahi|nahin|koi nahi|aap dekh lo|tum dekh lo|your choice)$/i;
+
+/** The user's instruction → structure + length / paragraphs (INSTRUCTIONS_PROMPT); without the LLM the words are the structure. */
+export async function readInstructions(text: string): Promise<WritingInstructions> {
+  const base: WritingInstructions = { text: text.slice(0, 4000), structure: text.slice(0, 4000) };
+  const openai = getOpenAIService();
+  if (!openai) return base;
+  try {
+    const a = await openai.completeJson(INSTRUCTIONS_PROMPT, JSON.stringify({ instructions: text.slice(0, 4000) }), 0);
+    const range = (v: unknown, lo: number, hi: number): { min: number; max: number } | undefined => {
+      if (!v || typeof v !== "object") return undefined;
+      const o = v as Obj;
+      const min = Math.round(Number(o.min));
+      const max = Math.round(Number(o.max));
+      if (!Number.isFinite(min) || !Number.isFinite(max) || min < lo || max > hi || min > max) return undefined;
+      return { min, max };
+    };
+    const structure = typeof a.structure === "string" && a.structure.trim() ? a.structure.trim().slice(0, 3000) : base.structure;
+    const paragraphs = range(a.paragraphs, 1, 5);
+    let words = range(a.words, 30, 200);
+    // A cap ("not more than 90 words") is not a narrow band: at least 40 words of room.
+    if (words && words.max - words.min < 40) words = { min: Math.max(30, words.max - 40), max: words.max };
+    return { ...base, structure, ...(paragraphs ? { paragraphs } : {}), ...(words ? { words } : {}), ...(a.target_numbers === true ? { targetNumbers: true } : {}) };
+  } catch (err) {
+    log.warn({ err: (err as Error).message }, "reading the writing instructions failed — using the words as they are");
+    return base;
+  }
+}
+
+function instructionsAgainQuestion(ctx: CampaignCreationState): string {
+  const now = ctx.instructionsAsked ? `\n\nNow: ${ctx.instructions ? `*"${ctx.instructions.text.slice(0, 300)}"*` : "**default**"} — type new instructions, or ${KEEP_HINT}.` : "";
+  return `${INSTRUCTIONS_QUESTION}${now}`;
+}
+
+async function receivedInstructions(state: AgentGraphStateType, ctx: CampaignCreationState, key: string, msg: string): Promise<Patch> {
+  if (KEEP_RE.test(msg) && ctx.instructionsAsked) {
+    // Emails already written to these instructions: back to them, nothing is written again.
+    const job = ctx.afterRun ? await loadJob(key) : undefined;
+    if (job && Object.keys(job.results).length > 0) return reply({ ...ctx, step: "review" }, reviewText(job, "Instructions kept. Your emails:", ctx));
+    return afterInstructions(state, ctx, key);
+  }
+  if (DEFAULT_INSTRUCTIONS_RE.test(msg)) {
+    const { instructions: _old, ...rest } = ctx;
+    return afterInstructions(state, { ...rest, instructionsAsked: true }, key);
+  }
+  if (msg.length < 8) return reply(ctx, `Please describe how the emails should be written, or reply **default**.\n\n${INSTRUCTIONS_QUESTION}`);
+  const instructions = await readInstructions(msg);
+  return afterInstructions(state, { ...ctx, instructions, instructionsAsked: true }, key);
+}
+
+export const SUBJECT_QUESTION = [
+  "**How should the subject lines be?** Tell me in your own words — e.g. *short, with the company name and the problem, no questions*.",
+  "Or reply **default**: a short, professional subject with the company name and the value (e.g. *Faster Volunteer Onboarding for Dovetail Agency*).",
+].join("\n");
+
+/** Once per campaign, after the email instructions: the subject-line instructions. */
+function afterInstructions(state: AgentGraphStateType, ctx: CampaignCreationState, key: string): Promise<Patch> | Patch {
+  if (ctx.kind !== "personalize" && !ctx.subjectAsked) return reply({ ...ctx, step: "subject_instructions" }, SUBJECT_QUESTION);
+  return senderOrWrite(state, ctx, key);
+}
+
+async function receivedSubjectInstructions(state: AgentGraphStateType, ctx: CampaignCreationState, key: string, msg: string): Promise<Patch> {
+  if (KEEP_RE.test(msg) && ctx.subjectAsked) return senderOrWrite(state, ctx, key);
+  if (DEFAULT_INSTRUCTIONS_RE.test(msg)) {
+    const { subjectInstructions: _old, ...rest } = ctx;
+    return senderOrWrite(state, { ...rest, subjectAsked: true }, key);
+  }
+  if (msg.length < 3) return reply(ctx, `Please describe the subject lines you want, or reply **default**.\n\n${SUBJECT_QUESTION}`);
+  return senderOrWrite(state, { ...ctx, subjectInstructions: msg.slice(0, 1500), subjectAsked: true }, key);
 }
 
 async function receivedSender(state: AgentGraphStateType, ctx: CampaignCreationState, key: string, msg: string): Promise<Patch> {
   const name = msg.replace(/^["“']|["”']$/g, "").trim();
-  if (!/^[\p{L}][\p{L} .'-]{0,40}$/u.test(name)) return reply(ctx, "Please send just the first name that should sign the emails (e.g. *Bassam*).");
-  return startGeneration(state, { ...ctx, senderName: name }, key);
+  if (!/^[\p{L}][\p{L}\p{N} .,'&()|—–-]{0,59}$/u.test(name)) return reply(ctx, "Please send just the name that should sign the emails (e.g. *Your Name* or *Your Company Name*).");
+  if (ctx.kind === "personalize") return startGeneration(state, { ...ctx, senderName: name }, key);
+  return reply({ ...ctx, step: "template_category", senderName: name }, categoryQuestion(ctx));
 }
 
 export async function startGeneration(state: AgentGraphStateType, ctx: CampaignCreationState, key: string): Promise<Patch> {
@@ -431,7 +834,11 @@ export async function startGeneration(state: AgentGraphStateType, ctx: CampaignC
     name: ctx.name ?? "",
     purpose: ctx.purpose ?? "",
     ...(ctx.senderName ? { senderName: ctx.senderName } : {}),
-    language: "English, unless the purpose asks for another language",
+    language: "English",
+    ...(ctx.instructions ? { structure: ctx.instructions.structure } : {}),
+    ...(ctx.instructions && (ctx.instructions.paragraphs || ctx.instructions.words)
+      ? { format: { ...(ctx.instructions.paragraphs ? { paragraphs: ctx.instructions.paragraphs } : {}), ...(ctx.instructions.words ? { words: ctx.instructions.words } : {}) } }
+      : {}),
     ...(ctx.kind === "personalize" ? personalizeBrief(ctx.personalize) : {}),
   };
   job.kind = "generate";
@@ -442,7 +849,7 @@ export async function startGeneration(state: AgentGraphStateType, ctx: CampaignC
   return reply(
     { ...ctx, step: "generating", afterRun: "review" },
     [
-      `Got it. I'm now researching every link and writing **one email and subject for each of the ${job.recipients.length} recipients**.`,
+      `Got it. I'm now reading every row, working out each prospect's industry and its real challenges, researching every link and writing **one email and subject for each of the ${job.recipients.length} recipients**${ctx.instructions ? " — following your instructions" : ""}.`,
       "",
       `This takes about **${minutes} minute${minutes === 1 ? "" : "s"}**. Send any message (e.g. **status**) to see the progress — I'll show you samples as soon as it's done.`,
     ].join("\n"),
@@ -471,7 +878,7 @@ async function whileGenerating(state: AgentGraphStateType, ctx: CampaignCreation
 // ── Step 5: review emails + subjects ─────────────────────────────────────────
 
 function ordered(job: CreationJob): Array<{ n: number; r: CampaignRecipient; e: GeneratedEmail | undefined }> {
-  return job.recipients.map((r, i) => ({ n: i + 1, r, e: job.results[r.email.toLowerCase()] }));
+  return job.recipients.map((r, i) => ({ n: i + 1, r, e: job.results[recipientKey(r)] }));
 }
 
 /** One email exactly as it will be sent (plain text), quoted. */
@@ -479,7 +886,8 @@ function emailBlock(n: number, r: CampaignRecipient, e: GeneratedEmail): string 
   const who = r.name ? `${r.name} — ${r.email}` : r.email;
   const quote = (text: string) => text.split("\n").map((l) => `> ${l}`).join("\n");
   const followUps = (e.followUps ?? []).flatMap((f, i) => ["", `**Follow-up ${i + 1}:**`, "", quote(f.body)]);
-  return [`**#${n} ${who}**${r.company ? ` (${r.company})` : ""} · personalization: ${e.level}`, `**Subject:** ${e.subject}`, "", quote(e.body), ...followUps].join("\n");
+  const industry = e.industry ? [`*Industry: ${e.industry}${e.painPoints?.length ? ` — challenges: ${e.painPoints.join("; ")}` : ""}*`] : [];
+  return [`**#${n} ${who}**${r.company ? ` (${r.company})` : ""} · personalization: ${e.level}`, ...industry, `**Subject:** ${e.subject}`, "", quote(e.body), ...followUps].join("\n");
 }
 
 /** The writer found nothing about this person in their row or links: writing again cannot help, the file must be fixed. */
@@ -593,6 +1001,8 @@ async function reviewing(state: AgentGraphStateType, ctx: CampaignCreationState,
   if (APPROVE_RE.test(msg) && msg.length <= 30) {
     if (!items.some((x) => x.e && !x.e.error)) return reply(ctx, ["No email is written yet, so there is nothing to approve.", "", reviewOptions(ctx, job)].join("\n"));
     if (ctx.kind === "personalize") return savePersonalized(state, ctx, key);
+    // The emails already follow the user's own instructions: no template step, straight to the sender and schedule.
+    if (ctx.instructions) return createAndSave(state, { ...ctx, template: { name: "Your instructions", structure: ctx.instructions.structure } }, key);
     return reply({ ...ctx, step: "template_category" }, categoryQuestion(ctx));
   }
 
@@ -605,7 +1015,7 @@ async function reviewing(state: AgentGraphStateType, ctx: CampaignCreationState,
   }
 
   if (/^(show|see|view|list)\s+(all|every)|^all emails$|^sab(\s+\w+)?\s+(dikhao|dikha do)$/i.test(msg)) {
-    const lines = items.slice(0, 200).map((x) => `${x.n}. ${x.r.email} — ${x.e && !x.e.error ? x.e.subject : "*(no email)*"}`);
+    const lines = items.slice(0, 200).map((x) => `${x.n}. ${x.r.email}${x.e?.industry ? ` (${x.e.industry})` : ""} — ${x.e && !x.e.error ? x.e.subject : "*(no email)*"}`);
     return reply(ctx, [`**All ${items.length} recipients:**`, "", ...lines, "", "Say **show N** for a full email.", "", reviewOptions(ctx, job)].join("\n"));
   }
 
@@ -625,9 +1035,9 @@ async function reviewing(state: AgentGraphStateType, ctx: CampaignCreationState,
     const x = at(Number(regen[1]));
     if (!x) return reply(ctx, `There is no recipient #${regen[1]}. Choose 1–${items.length}.`);
     if (!auth) return reply(ctx, "Please sign in again — I could not write the email.");
-    job.results[x.r.email.toLowerCase()] = await writeEmail(x.r, job, auth);
+    job.results[recipientKey(x.r)] = await writeEmail(x.r, job, auth);
     await saveJob(key, job);
-    const e = job.results[x.r.email.toLowerCase()]!;
+    const e = job.results[recipientKey(x.r)]!;
     return reply(ctx, [e.error ? needsReviewBlock(x.n, x.r, e, ctx) : `New email for #${x.n}:\n\n${emailBlock(x.n, x.r, e)}`, "", reviewOptions(ctx, job)].join("\n"));
   }
 
@@ -638,12 +1048,12 @@ async function reviewing(state: AgentGraphStateType, ctx: CampaignCreationState,
     if (!x.e?.body) return reply(ctx, `#${x.n} has no draft yet. Say **regenerate ${x.n}** first.`);
     const before = x.e;
     const after = await rewriteEmail(before, x.r, job, one[2]!.trim());
-    job.results[x.r.email.toLowerCase()] = after.issues?.length && !before.error ? { ...before } : after;
+    job.results[recipientKey(x.r)] = after.issues?.length && !before.error ? { ...before } : after;
     await saveJob(key, job);
     if (after.issues?.length && after.body === before.body) {
       return reply(ctx, [`I could not apply that to #${x.n} without breaking the email rules:`, ...after.issues.slice(0, 4).map((i) => `- ${i}`), "", "The email stays as it was.", "", reviewOptions(ctx, job)].join("\n"));
     }
-    return reply(ctx, ["Updated:", "", emailBlock(x.n, x.r, job.results[x.r.email.toLowerCase()]!), "", reviewOptions(ctx, job)].join("\n"));
+    return reply(ctx, ["Updated:", "", emailBlock(x.n, x.r, job.results[recipientKey(x.r)]!), "", reviewOptions(ctx, job)].join("\n"));
   }
 
   // A question or a request to see something is not a change for every email.
@@ -686,7 +1096,7 @@ function guessCategory(text: string): string | undefined {
 function categoryQuestion(ctx: CampaignCreationState): string {
   const guess = guessCategory(`${ctx.purpose ?? ""} ${ctx.name ?? ""}`);
   return [
-    "Emails approved. Now the **template** (how each email is laid out — the text stays personal).",
+    "Now the **template** — how every email is laid out (each one stays personal). I'll show you 2 sample emails with it before writing the rest.",
     "",
     "**What is this campaign related to?**",
     ...CAMPAIGN_CATEGORIES.map((c, i) => `${i + 1}. ${c}${c === guess ? " ← my guess from your purpose" : ""}`),
@@ -703,15 +1113,20 @@ async function choseCategory(ctx: CampaignCreationState, key: string, msg: strin
 
   const suggested = await suggestTemplates(ctx, category, key);
   const choices = [...suggested, ...DEFAULT_TEMPLATES];
-  const lines = [
+  return reply({ ...ctx, step: "template_pick", category, templateChoices: choices }, templateList(category, choices));
+}
+
+/** The template choices: the suggested ones first, then the defaults. */
+function templateList(category: string, choices: CampaignTemplate[]): string {
+  const suggested = Math.max(0, choices.length - DEFAULT_TEMPLATES.length);
+  return [
     `Campaign type: **${category}**. Templates you can use:`,
     "",
-    ...choices.map((t, i) => `${i + 1}. **${t.name}**${t.reason ? ` — ${t.reason}` : ""}${i < suggested.length ? " *(suggested for this campaign)*" : i === suggested.length ? " *(default templates from here)*" : ""}`),
+    ...choices.map((t, i) => `${i + 1}. **${t.name}**${t.reason ? ` — ${t.reason}` : ""}${i < suggested ? " *(suggested for this campaign)*" : i === suggested && suggested > 0 ? " *(default templates from here)*" : ""}`),
     "",
     "Reply with a **number**, or **describe your own structure** (e.g. *start with their project, then one past project of mine, ask for a call*),",
     "or a number with changes (e.g. *2 but shorter*).",
-  ];
-  return reply({ ...ctx, step: "template_pick", category, templateChoices: choices }, lines.join("\n"));
+  ].join("\n");
 }
 
 async function suggestTemplates(ctx: CampaignCreationState, category: string, key: string): Promise<CampaignTemplate[]> {
@@ -742,25 +1157,147 @@ async function suggestTemplates(ctx: CampaignCreationState, category: string, ke
   }
 }
 
-/** Rewrites every email to the template's structure (each is checked again), then shows the preview. */
+/** Emails written as a preview of a template before the rest are written. */
+const SAMPLE_COUNT = 3;
+
+/** The writer's brief: the campaign, the template structure and the user's own instructions (they win). */
+function briefFor(ctx: CampaignCreationState, template: CampaignTemplate): NonNullable<CreationJob["brief"]> {
+  const structure = ctx.instructions
+    ? `${template.structure}\nThe user's own instructions (they win where they differ): ${ctx.instructions.structure}`
+    : template.structure;
+  const format = ctx.instructions && (ctx.instructions.paragraphs || ctx.instructions.words)
+    ? { ...(ctx.instructions.paragraphs ? { paragraphs: ctx.instructions.paragraphs } : {}), ...(ctx.instructions.words ? { words: ctx.instructions.words } : {}) }
+    : undefined;
+  return {
+    name: ctx.name ?? "",
+    purpose: ctx.purpose ?? "",
+    ...(ctx.senderName ? { senderName: ctx.senderName } : {}),
+    language: "English",
+    structure,
+    ...(format ? { format } : {}),
+    ...(ctx.instructions?.text ? { userInstructions: ctx.instructions.text } : {}),
+    ...(ctx.subjectInstructions ? { subjectInstructions: ctx.subjectInstructions } : {}),
+    ...(ctx.instructions?.targetNumbers ? { targetNumbers: true } : {}),
+    ...(ctx.senderName ? { signature: ctx.senderName } : {}),
+  };
+}
+
+/** The template is tried on the first recipients (written and checked); nothing is saved yet. */
 async function applyTemplate(state: AgentGraphStateType, ctx: CampaignCreationState, key: string, template: CampaignTemplate): Promise<Patch> {
   const auth = authOf(state);
-  if (!auth) return reply(ctx, "Please sign in again — I could not apply the template.");
+  if (!auth) return reply(ctx, "Please sign in again — I could not write the sample emails.");
   const job = await loadJob(key);
   if (!job) return done("I lost this campaign's data (it may have expired). Say **create campaign** to start again.");
-  if (job.brief) job.brief.structure = template.structure;
-  job.kind = "rewrite";
-  job.instruction = templateInstruction(template);
+  job.brief = briefFor(ctx, template);
+  job.kind = "generate";
+  job.results = {};
   job.doneInRun = [];
-  startRun(key, job, auth);
-  // Show the preview right away, as before; only a very long list falls back to "send a message to check".
-  const until = Date.now() + TEMPLATE_WAIT_MS;
-  while (Date.now() < until && isRunningHere(key)) await new Promise((r) => setTimeout(r, 250));
-  if (!isRunningHere(key)) return reply({ ...ctx, step: "template_review", template }, await templatePreview(key, template));
-  return reply(
-    { ...ctx, step: "generating", afterRun: "template_review", template },
-    `Applying the **${template.name}** template to all ${job.recipients.length} emails. Send any message in a bit to see the preview.`,
+  for (const r of job.recipients.slice(0, SAMPLE_COUNT)) {
+    // One after the other, so the second sample is checked against the first (no repeated opening or subject).
+    job.results[recipientKey(r)] = await writeEmail(r, job, auth);
+  }
+  await saveJob(key, job);
+  return reply({ ...ctx, step: "template_review", template }, samplePreview(job, template));
+}
+
+function samplePreview(job: CreationJob, template: CampaignTemplate): string {
+  const samples = ordered(job).filter((x) => x.e);
+  const total = job.recipients.length;
+  return [
+    `Template **${template.name}**. ${samples.length === 1 ? "A sample email" : `${samples.length} sample emails`}, exactly as they will be sent — plain text, no design:`,
+    "",
+    ...samples.flatMap((x) => [x.e && !x.e.error ? emailBlock(x.n, x.r, x.e) : needsReviewBlock(x.n, x.r, x.e, { step: "template_review", atIso: "" }), ""]),
+    `Reply **approve** to write all **${total}** emails with this template — they are written in the background while you choose the email account and the schedule, and each one is saved to the draft campaign as soon as it is ready.`,
+    "Or tell me what to change in the structure, or pick another template number.",
+  ].join("\n");
+}
+
+/** Template approved: the rest of the emails are written in the background; the draft campaign is created right away. */
+async function startBackground(state: AgentGraphStateType, ctx: CampaignCreationState, key: string): Promise<Patch> {
+  const auth = authOf(state);
+  if (!auth) return reply(ctx, "Please sign in again — I could not start writing the emails.");
+  const job = await loadJob(key);
+  if (!job) return done("I lost this campaign's data (it may have expired). Say **create campaign** to start again.");
+  if (!isRunningHere(key) && job.status !== "done") {
+    // The samples are kept; only the other recipients are written.
+    job.doneInRun = Object.keys(job.results);
+    startRun(key, job, auth);
+  }
+  return createDraft(state, { ...ctx, background: true }, key);
+}
+
+/** The draft campaign (sender from the box, the default or the only account); every written email is saved to it. */
+async function createDraft(state: AgentGraphStateType, ctx: CampaignCreationState, key: string): Promise<Patch> {
+  const auth = authOf(state);
+  if (!auth) return reply(ctx, "Please sign in again — I could not create the campaign.");
+  let campaignId = ctx.campaignId;
+  if (!campaignId) {
+    const created = await callTool(
+      "create_campaign",
+      { name: ctx.name, subject: SUBJECT_PLACEHOLDER, body: BODY_PLACEHOLDER, bodyFormat: "html", ...senderArgs(ctx, state.senderDefaults?.smtpSettingsId) },
+      auth,
+    );
+    if (!created.ok) {
+      if (created.code === "SMTP_SELECTION_REQUIRED") {
+        const choices = (Array.isArray(created.details.choices) ? created.details.choices : []) as Array<{ id: number; fromEmail: string; fromName?: string }>;
+        return askSender({ ...ctx, step: "smtp", smtpChoices: choices }, senderQuestion("this campaign"));
+      }
+      return reply({ ...ctx, step: "template_review" }, `I could not create the campaign: ${created.message}\n\nThe emails are still being written. Reply **approve** to try creating the campaign again, or **cancel**.`);
+    }
+    const id = created.data.id;
+    campaignId = typeof id === "number" ? String(id) : typeof id === "string" ? id : undefined;
+    if (!campaignId) return reply(ctx, "The campaign was created but I did not get its ID back. Please check your campaign list.");
+  }
+  const job = await attachCampaign(key, campaignId, auth);
+  const total = job?.recipients.length ?? 0;
+  return askSchedule(
+    state,
+    { ...ctx, step: "schedule", campaignId, saved: { added: total, rejected: 0, failedEmails: 0 } },
+    [`Draft campaign **${ctx.name}** created. Every email is saved to it as soon as it is written.`, "", SCHEDULE_QUESTION].join("\n"),
+    { activeCampaignId: campaignId },
   );
+}
+
+/** Waiting for the last emails: a progress box the chat refreshes by itself; the approval follows when all are written. */
+function waitingReply(ctx: CampaignCreationState, job: CreationJob, before = ""): Patch {
+  const total = job.recipients.length;
+  const doneCount = Math.min(total, job.doneInRun.length);
+  const status = `The schedule is saved. I'm still writing the emails: **${doneCount}/${total}** done. I'll show the confirmation here as soon as all of them are written — you don't need to type anything.`;
+  const message = before ? `${before}\n\n${status}` : status;
+  return reply(ctx, message, { formattedResponse: needsInput(message, ctx, { kind: "progress", done: doneCount, total }) });
+}
+
+/** After the schedule: the approval once every email is written and saved; until then the waiting step. */
+async function finishWhenReady(state: AgentGraphStateType, ctx: CampaignCreationState, key: string, sendText: string, details?: string[]): Promise<Patch> {
+  const auth = authOf(state);
+  let job = await currentJob(key);
+  if (!job) return done("I lost this campaign's data (it may have expired). The draft campaign stays on the Campaigns page.", ctx.campaignId ? { activeCampaignId: ctx.campaignId } : {});
+  if (job.status === "running" && !isRunningHere(key) && auth) {
+    startRun(key, job, auth);
+    job = (await currentJob(key)) ?? job;
+  }
+  // Still writing: the confirmation now, no waiting. A confirm starts the campaign by itself once the last email is saved.
+  if (job.status === "running") {
+    if (auth && ctx.campaignId) job = (await attachCampaign(key, ctx.campaignId, auth)) ?? job;
+    const failedEmails = Object.values(job.results).filter((e) => e.error).length;
+    return finish(state, { ...ctx, saved: { added: job.savedAdded ?? 0, rejected: 0, failedEmails } }, key, sendText, details);
+  }
+  const waitCtx: CampaignCreationState = { ...ctx, step: "waiting", pendingFinish: { sendText, ...(details ? { details } : {}) } };
+  if (job.status === "ready") return waitingReply(waitCtx, job);
+  // Everything is written: the last ones saved too, then the approval.
+  if (auth && ctx.campaignId) job = (await attachCampaign(key, ctx.campaignId, auth)) ?? job;
+  const added = job.savedAdded ?? 0;
+  const failedEmails = Object.values(job.results).filter((e) => e.error).length;
+  if (added === 0) {
+    return done(
+      [
+        `No email could be saved to **${ctx.name}**${job.saveError ? ` (${job.saveError})` : ""}. The draft campaign stays on the Campaigns page, nothing was sent.`,
+        failedEmails ? `${failedEmails} recipient${failedEmails === 1 ? "" : "s"} need review — most often the file has nothing about them to write from. Add details to the file and say **create campaign** again.` : "",
+      ].filter(Boolean).join("\n\n"),
+      ctx.campaignId ? { activeCampaignId: ctx.campaignId } : {},
+    );
+  }
+  return finish(state, { ...ctx, saved: { added, rejected: 0, failedEmails } }, key, sendText, details);
 }
 
 /** How long a template choice waits for the emails to be rewritten before answering. */
@@ -794,7 +1331,13 @@ async function pickedTemplate(state: AgentGraphStateType, ctx: CampaignCreationS
 }
 
 async function reviewedTemplate(state: AgentGraphStateType, ctx: CampaignCreationState, key: string, msg: string): Promise<Patch> {
-  if (APPROVE_RE.test(msg) && msg.length <= 30) return createAndSave(state, ctx, key);
+  if (APPROVE_RE.test(msg) && msg.length <= 30) return ctx.kind === "personalize" ? createAndSave(state, ctx, key) : startBackground(state, ctx, key);
+  // The samples showed rows with nothing to write from: the corrected file comes next (same template).
+  if (canReupload(ctx) && !ctx.background && UPLOAD_AGAIN_RE.test(msg)) {
+    return reply({ ...ctx, step: "file" }, `Send the corrected file with the 📎 button. I'll keep the name, purpose and the **${ctx.template?.name ?? "chosen"}** template and show new samples.
+
+${FILE_QUESTION}`);
+  }
   if (/^#?\d{1,2}\b/.test(msg)) return pickedTemplate(state, ctx, key, msg);
   if (msg.length < 3 || !ctx.template) return reply(ctx, "Reply **approve** to continue, or tell me what to change in the structure.");
   return applyTemplate(state, ctx, key, { name: `${ctx.template.name} (edited)`, structure: `${ctx.template.structure} Also: ${msg.slice(0, 400)}` });
@@ -802,7 +1345,36 @@ async function reviewedTemplate(state: AgentGraphStateType, ctx: CampaignCreatio
 
 // ── Step 7: create the draft, save recipients, schedule ──────────────────────
 
-const SCHEDULE_QUESTION = "**When should it be sent?** Reply **now**, or a date and time (e.g. *tomorrow 10am*, *kal subah 9 baje*, *15 Nov 3pm*).";
+export const SCHEDULE_QUESTION =
+  "**When should it be sent?** Set it in the box below and press **Confirm schedule** — or reply **now**, or a date and time (e.g. *tomorrow 10am*, *kal subah 9 baje*, *15 Nov 3pm*).";
+
+/** The email account question; the chat shows the sender box under it (several accounts / aliases can be picked). */
+export function senderQuestion(what: string): string {
+  return [
+    `**Which email account should send ${what}?**`,
+    "Pick one or more in the box below and press **Confirm sender**. Several accounts take turns sending (each sends at most 20 emails a day). You can also reply with the email address.",
+  ].join("\n");
+}
+
+export function askSender(ctx: CampaignCreationState, message: string): Patch {
+  return reply(ctx, message, { formattedResponse: needsInput(message, ctx, { kind: "sender" }) });
+}
+
+/** create_campaign's sender fields: the accounts (and aliases) from the sender box, else one account. */
+export function senderArgs(ctx: CampaignCreationState, fallbackId?: number | null): Record<string, unknown> {
+  if (ctx.smtpSettingIds?.length) {
+    return { smtpSettingIds: ctx.smtpSettingIds, ...(ctx.aliasIds?.length ? { aliasIds: ctx.aliasIds } : {}) };
+  }
+  const id = ctx.smtpSettingsId ?? fallbackId ?? undefined;
+  return id ? { smtpSettingsId: id } : {};
+}
+
+/** A schedule-step reply: the chat shows the schedule box (start, per day, days, hours, stop) under it. */
+export function askSchedule(state: AgentGraphStateType, ctx: CampaignCreationState, message: string, extra: Patch = {}): Patch {
+  const smtpSettingsId = ctx.smtpSettingsId ?? state.senderDefaults?.smtpSettingsId;
+  const form: ScheduleForm = { kind: "schedule", recipientCount: ctx.saved?.added ?? 0, ...(smtpSettingsId ? { smtpSettingsId } : {}) };
+  return reply(ctx, message, { ...extra, formattedResponse: needsInput(message, ctx, form as unknown as Obj) });
+}
 
 async function createAndSave(state: AgentGraphStateType, ctx: CampaignCreationState, key: string): Promise<Patch> {
   const auth = authOf(state);
@@ -813,7 +1385,6 @@ async function createAndSave(state: AgentGraphStateType, ctx: CampaignCreationSt
 
   let campaignId = ctx.campaignId;
   if (!campaignId) {
-    const smtpId = ctx.smtpSettingsId ?? state.senderDefaults?.smtpSettingsId;
     const created = await callTool(
       "create_campaign",
       {
@@ -821,17 +1392,14 @@ async function createAndSave(state: AgentGraphStateType, ctx: CampaignCreationSt
         subject: SUBJECT_PLACEHOLDER,
         body: BODY_PLACEHOLDER,
         bodyFormat: "html",
-        ...(smtpId ? { smtpSettingsId: smtpId } : {}),
+        ...senderArgs(ctx, state.senderDefaults?.smtpSettingsId),
       },
       auth,
     );
     if (!created.ok) {
       if (created.code === "SMTP_SELECTION_REQUIRED") {
         const choices = (Array.isArray(created.details.choices) ? created.details.choices : []) as Array<{ id: number; fromEmail: string; fromName?: string }>;
-        return reply(
-          { ...ctx, step: "smtp", smtpChoices: choices },
-          ["**Which email account should send this campaign?**", "", ...choices.map((c, i) => `${i + 1}. **${c.fromEmail}**${c.fromName ? ` (${c.fromName})` : ""}`), "", "Reply with the number or the email address."].join("\n"),
-        );
+        return askSender({ ...ctx, step: "smtp", smtpChoices: choices }, senderQuestion("this campaign"));
       }
       return reply(ctx, `I could not create the campaign: ${created.message}\n\nFix it and reply **approve** to try again, or **cancel**.`);
     }
@@ -855,13 +1423,14 @@ async function createAndSave(state: AgentGraphStateType, ctx: CampaignCreationSt
   const failedEmails = items.length - rows.length;
   if (rows.length === 0) return reply(ctx, "There are no written emails to save. Go back with **regenerate N**, or **cancel**.");
 
-  const saved = await callTool("save_csv_recipients", { campaignId, rows }, auth);
+  const saved = await callTool("save_csv_recipients", { campaignId, rows, allowDuplicates: true }, auth);
   if (!saved.ok) return reply(ctx, `The draft campaign is created, but saving the recipients failed: ${saved.message}\n\nReply **approve** to try saving again, or **cancel**.`, { activeCampaignId: campaignId });
   const added = Number(saved.data.added) || 0;
   const rejected = Number(saved.data.rejected) || 0;
   const notAdded = rows.length - added;
 
-  return reply(
+  return askSchedule(
+    state,
     { ...ctx, step: "schedule", saved: { added, rejected, failedEmails } },
     [
       `Draft campaign **${ctx.name}** created and **${added}** recipients saved, each with their own subject and email.`,
@@ -876,10 +1445,23 @@ async function createAndSave(state: AgentGraphStateType, ctx: CampaignCreationSt
 
 async function choseSmtp(state: AgentGraphStateType, ctx: CampaignCreationState, key: string, msg: string): Promise<Patch> {
   const choices = ctx.smtpChoices ?? [];
+  const what = ctx.kind === "personalize" ? "these emails" : "this campaign";
+  // The sender box: one or more accounts (sends rotate), optionally only some aliases.
+  if (state.senderChoice) {
+    const ids = [...new Set(state.senderChoice.smtpSettingIds)];
+    if (choices.length > 0 && ids.some((id) => !choices.some((c) => c.id === id))) {
+      return askSender(ctx, `That account is not one of the accounts I can use. Please choose again.\n\n${senderQuestion(what)}`);
+    }
+    const chosen = { ...ctx, smtpSettingsId: ids[0]!, smtpSettingIds: ids, aliasIds: [...new Set(state.senderChoice.aliasIds)] };
+    if (ctx.kind === "personalize") return savePersonalized(state, { ...chosen, step: "review" }, key);
+    if (ctx.background) return createDraft(state, chosen, key);
+    return createAndSave(state, { ...chosen, step: "template_review" }, key);
+  }
   const n = Number(msg.match(/^#?(\d{1,2})$/)?.[1]);
   const pick = (n >= 1 ? choices[n - 1] : undefined) ?? choices.find((c) => msg.toLowerCase().includes(c.fromEmail.toLowerCase()));
-  if (!pick) return reply(ctx, `Please reply with a number from 1 to ${choices.length}, or the email address.`);
+  if (!pick) return askSender(ctx, `Please choose the account in the box below, or reply with its email address.\n\n${senderQuestion(what)}`);
   if (ctx.kind === "personalize") return savePersonalized(state, { ...ctx, step: "review", smtpSettingsId: pick.id }, key);
+  if (ctx.background) return createDraft(state, { ...ctx, smtpSettingsId: pick.id }, key);
   return createAndSave(state, { ...ctx, step: "template_review", smtpSettingsId: pick.id }, key);
 }
 
@@ -913,6 +1495,17 @@ async function chosenSchedule(state: AgentGraphStateType, ctx: CampaignCreationS
   if (!auth || !ctx.campaignId) return reply(ctx, "Please sign in again — I could not schedule the campaign.");
   const timeZone = state.clientTimezone || "Asia/Karachi";
 
+  // The schedule box: every setting is saved on the draft, then the start is confirmed.
+  if (state.scheduleChoice) {
+    const choice = state.scheduleChoice;
+    const fields = scheduleUpdateArgs(choice, (local) => zonedToIso(local, timeZone));
+    if (!fields.ok) return askSchedule(state, ctx, `${fields.error}\n\n${SCHEDULE_QUESTION}`);
+    const saved = await callTool("update_campaign", { campaignId: ctx.campaignId, ...fields.args }, auth);
+    if (!saved.ok) return askSchedule(state, ctx, `I could not save that schedule: ${saved.message}\n\n${SCHEDULE_QUESTION}`);
+    const sendText = choice.startAt ? `**${choice.startAt.replace("T", " ")}** (${timeZone})` : "now, as soon as you confirm";
+    return ctx.background ? finishWhenReady(state, ctx, key, sendText, scheduleLines(choice, timeZone)) : finish(state, ctx, key, sendText, scheduleLines(choice, timeZone));
+  }
+
   let status: "now" | "scheduled" | "unclear" = /^(now|abhi|right now|foran|immediately|send now|abhi bhej do)\b/i.test(msg) ? "now" : "unclear";
   let local = "";
   if (status === "unclear") {
@@ -934,48 +1527,72 @@ async function chosenSchedule(state: AgentGraphStateType, ctx: CampaignCreationS
       local = msg.replace("T", " ");
     }
   }
-  if (status === "unclear") return reply(ctx, `I could not read a time from that. ${SCHEDULE_QUESTION}`);
+  if (status === "unclear") return askSchedule(state, ctx, `I could not read a time from that. ${SCHEDULE_QUESTION}`);
 
   let sendText = "now, as soon as you confirm";
   if (status === "scheduled") {
     const iso = zonedToIso(local, timeZone);
-    if (!iso) return reply(ctx, `I could not read a time from that. ${SCHEDULE_QUESTION}`);
-    if (new Date(iso).getTime() <= Date.now() + 60_000) return reply(ctx, `**${local}** (${timeZone}) has already passed. Please give a time in the future.`);
+    if (!iso) return askSchedule(state, ctx, `I could not read a time from that. ${SCHEDULE_QUESTION}`);
+    if (new Date(iso).getTime() <= Date.now() + 60_000) return askSchedule(state, ctx, `**${local}** (${timeZone}) has already passed. Please give a time in the future.`);
     const updated = await callTool("update_campaign", { campaignId: ctx.campaignId, scheduledAt: iso }, auth);
-    if (!updated.ok) return reply(ctx, `I could not set that time: ${updated.message}\n\n${SCHEDULE_QUESTION}`);
+    if (!updated.ok) return askSchedule(state, ctx, `I could not set that time: ${updated.message}\n\n${SCHEDULE_QUESTION}`);
     sendText = `**${local}** (${timeZone})`;
   }
-  return finish(state, ctx, key, sendText);
+  return ctx.background ? finishWhenReady(state, ctx, key, sendText) : finish(state, ctx, key, sendText);
 }
 
 // ── Step 8: summary + confirmation (approval card) ───────────────────────────
 
-async function finish(state: AgentGraphStateType, ctx: CampaignCreationState, key: string, sendText: string): Promise<Patch> {
+function senderLine(ctx: CampaignCreationState, fallback: string): string {
+  const emails = (ctx.smtpSettingIds ?? []).map((id) => ctx.smtpChoices?.find((c) => c.id === id)?.fromEmail).filter((e): e is string => !!e);
+  const aliases = ctx.aliasIds?.length ? ` (${ctx.aliasIds.length} selected alias${ctx.aliasIds.length === 1 ? "" : "es"})` : "";
+  if (emails.length > 1) return `${emails.map((e) => `**${e}**`).join(", ")} — they take turns${aliases}`;
+  return `**${emails[0] ?? fallback}**${aliases}`;
+}
+
+async function finish(state: AgentGraphStateType, ctx: CampaignCreationState, key: string, sendText: string, scheduleDetails?: string[]): Promise<Patch> {
   const job = await loadJob(key);
   const written = job ? Object.values(job.results).filter((e) => !e.error) : [];
   const low = written.filter((e) => e.level === "low").length;
   const badLinks = written.flatMap((e) => e.links).filter((l) => !l.ok).length;
   const sender = ctx.smtpChoices?.find((c) => c.id === ctx.smtpSettingsId)?.fromEmail ?? state.senderDefaults?.fromEmail ?? "your default email account";
   const saved = ctx.saved ?? { added: 0, rejected: 0, failedEmails: 0 };
+  // Emails still being written in the background: confirm now, the campaign starts when the last one is saved.
+  const writing = !!job && ctx.background === true && job.status === "running";
+  const total = job?.recipients.length ?? 0;
+  const doneCount = Math.min(total, job?.doneInRun.length ?? 0);
   const summary = [
     `**Ready to ${sendText.startsWith("now") ? "start" : "schedule"} "${ctx.name}"**`,
     "",
-    `- Recipients: **${saved.added}** saved${ctx.file?.skipped ? `, ${ctx.file.skipped} rows skipped in the file` : ""}${saved.failedEmails ? `, ${saved.failedEmails} without an email` : ""}`,
+    ...(writing
+      ? [`- Emails: **${doneCount}/${total}** written so far — the rest are being written in the background and saved to the campaign one by one.`]
+      : []),
+    `- Recipients: **${saved.added}** saved${writing ? " so far" : ""}${ctx.file?.skipped ? `, ${ctx.file.skipped} rows skipped in the file` : ""}${saved.failedEmails ? `, ${saved.failedEmails} need review (not saved)` : ""}`,
     `- Emails: **${written.length}** personalized emails and subjects${low ? ` (${low} with little data to personalize)` : ""}${badLinks ? `, ${badLinks} links could not be opened` : ""}`,
+    ...(job && ctx.background
+      ? job.recipients
+          .map((r) => ({ r, e: job.results[recipientKey(r)] }))
+          .filter((x) => x.e?.error)
+          .slice(0, 10)
+          .map((x) => `- Not saved (needs review): ${x.r.email}${x.r.company ? ` (${x.r.company})` : ""} — ${x.e!.error}${x.e!.issues?.length ? `: ${x.e!.issues.slice(0, 2).join("; ")}` : ""}`)
+      : []),
     ctx.kind === "personalize" ? `- Settings: ${settingsLine(ctx.personalize)}` : `- Template: **${ctx.template?.name ?? "—"}**`,
-    `- Sender: **${sender}**`,
-    `- Send: ${sendText}`,
+    `- Sender: ${senderLine(ctx, sender)}`,
+    ...(scheduleDetails ?? [`- Send: ${sendText}`]),
     ...(ctx.kind === "personalize" && /running|in_progress|scheduled/i.test(ctx.source?.status ?? "")
       ? [`\n**${ctx.source?.name}** is still ${ctx.source?.status} and sends its own email to the same people. Pause it if they should only get these emails.`]
       : []),
     "",
-    "Nothing is sent until you confirm.",
+    writing
+      ? "Nothing is sent until you confirm. You can confirm now: the campaign starts by itself as soon as every email is written — you don't need to wait here."
+      : "Nothing is sent until you confirm.",
   ].join("\n");
-  await deleteJob(key);
+  // A running job keeps writing and saving; it is cleaned up by its TTL.
+  if (!writing) await deleteJob(key);
   return {
     intent: "start_campaign",
     toolName: "start_campaign",
-    toolArgs: { campaignId: ctx.campaignId },
+    toolArgs: { campaignId: ctx.campaignId, ...(writing ? { writingJobKey: key } : {}) },
     crmAction: { confirmText: summary, requiresApproval: true },
     campaignCreation: undefined,
     activeCampaignId: ctx.campaignId,

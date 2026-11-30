@@ -24,14 +24,19 @@
 import type { AgentGraphStateType } from "../graph/state/agentGraph.state.js";
 import { getOpenAIService } from "../services/openai.service.js";
 import { COLUMN_READER_PROMPT } from "../prompts/campaignCreation.prompt.js";
-import { guessLayout, layoutFromLlm, recipientsFromTable } from "./campaignCreationTable.js";
+import { guessLayout, layoutFromLlm, recipientKey, recipientsFromTable } from "./campaignCreationTable.js";
 import { BODY_PLACEHOLDER, SUBJECT_PLACEHOLDER } from "./campaignTemplates.js";
 import { jobKey, loadJob, saveJob, startRun, type CampaignBrief, type CreationJob } from "../services/campaignCreationJob.service.js";
 import { htmlToBody, splitBody } from "./emailRealism.js";
 import type { CampaignCreationState, PersonalizeSettings } from "./campaignCreationContext.js";
 import {
   MAX_RECIPIENTS,
+  SCHEDULE_QUESTION,
+  askSchedule,
+  askSender,
   authOf,
+  senderArgs,
+  senderQuestion,
   callTool,
   clearOtherFlows,
   done,
@@ -285,18 +290,18 @@ async function pickedCampaign(state: AgentGraphStateType, ctx: CampaignCreationS
 
   // The email each recipient already has: their own ai_subject / ai_body (written earlier), else the campaign's
   // subject and body with their row filled in. "Generate" rewrites exactly these to the chosen settings.
-  const byEmail = new Map(eligible.map((r) => [String(r.email).toLowerCase(), r]));
+  // Table row N (row 1 = the header) is eligible[N - 2]; rows, not emails, since an address may repeat.
   const existing: NonNullable<CreationJob["existing"]> = {};
   let signer: string | undefined;
   for (const r of recipients) {
-    const raw = byEmail.get(r.email.toLowerCase());
+    const raw = eligible[r.row - 2];
     const cf = ((raw?.customFields ?? {}) as Record<string, unknown>);
     const own = typeof cf.ai_body === "string" && cf.ai_body.trim() ? { subject: String(cf.ai_subject ?? ""), html: cf.ai_body } : undefined;
     const html = own?.html ?? fillPlaceholders(String(campaign.body ?? ""), r, typeof raw?.name === "string" ? raw.name : undefined, cf);
     const subject = own?.subject || fillPlaceholders(String(campaign.subject ?? ""), r, typeof raw?.name === "string" ? raw.name : undefined, cf);
     const body = htmlToBody(html).trim();
     if (!body || /\{\{\s*ai_body\s*\}\}/i.test(body)) continue;
-    existing[r.email.toLowerCase()] = { subject: subject.replace(/\{\{?\s*ai_subject\s*\}?\}/gi, "").trim(), body };
+    existing[recipientKey(r)] = { subject: subject.replace(/\{\{?\s*ai_subject\s*\}?\}/gi, "").trim(), body };
     signer ??= signerOf(body);
   }
 
@@ -490,19 +495,18 @@ export async function savePersonalized(state: AgentGraphStateType, ctx: Campaign
 
   let campaignId = ctx.campaignId;
   if (!campaignId) {
-    const smtpId = ctx.smtpSettingsId ?? ctx.source?.smtpSettingsId ?? state.senderDefaults?.smtpSettingsId;
     const created = await callTool(
       "create_campaign",
-      { name: ctx.name, subject: SUBJECT_PLACEHOLDER, body: BODY_PLACEHOLDER, bodyFormat: "html", ...(smtpId ? { smtpSettingsId: smtpId } : {}) },
+      {
+        name: ctx.name, subject: SUBJECT_PLACEHOLDER, body: BODY_PLACEHOLDER, bodyFormat: "html",
+        ...senderArgs(ctx, ctx.source?.smtpSettingsId ?? state.senderDefaults?.smtpSettingsId),
+      },
       auth,
     );
     if (!created.ok) {
       if (created.code === "SMTP_SELECTION_REQUIRED") {
         const choices = (Array.isArray(created.details.choices) ? created.details.choices : []) as Array<{ id: number; fromEmail: string; fromName?: string }>;
-        return reply(
-          { ...ctx, step: "smtp", smtpChoices: choices },
-          ["**Which email account should send these emails?**", "", ...choices.map((c, i) => `${i + 1}. **${c.fromEmail}**${c.fromName ? ` (${c.fromName})` : ""}`), "", "Reply with the number or the email address."].join("\n"),
-        );
+        return askSender({ ...ctx, step: "smtp", smtpChoices: choices }, senderQuestion("these emails"));
       }
       return reply(ctx, `I could not create the new draft campaign: ${created.message}\n\nReply **approve** to try again, or **cancel**.`);
     }
@@ -516,7 +520,7 @@ export async function savePersonalized(state: AgentGraphStateType, ctx: Campaign
   let trimmedRows = 0;
   let missingFollowUps = 0;
   const rows = job.recipients.flatMap((r) => {
-    const e = job.results[r.email.toLowerCase()];
+    const e = job.results[recipientKey(r)];
     if (!e || e.error) return [];
     const written: Record<string, string> = { ai_subject: e.subject, ai_body: e.bodyHtml.replace(/\r?\n/g, " ") };
     // Follow-ups are sent as plain text by the backend (it escapes them), so they are stored as plain text.
@@ -529,7 +533,7 @@ export async function savePersonalized(state: AgentGraphStateType, ctx: Campaign
   const failedEmails = job.recipients.length - rows.length;
   if (rows.length === 0) return reply(ctx, "There are no written emails to save. Go back with **regenerate N**, or **cancel**.");
 
-  const saved = await callTool("save_csv_recipients", { campaignId, rows }, auth);
+  const saved = await callTool("save_csv_recipients", { campaignId, rows, allowDuplicates: true }, auth);
   if (!saved.ok) return reply(ctx, `The new draft campaign is created, but saving the recipients failed: ${saved.message}\n\nReply **approve** to try again, or **cancel**.`, { activeCampaignId: campaignId });
   const added = Number(saved.data.added) || 0;
   const rejected = Number(saved.data.rejected) || 0;
@@ -549,7 +553,8 @@ export async function savePersonalized(state: AgentGraphStateType, ctx: Campaign
       : `- The follow-ups are saved on each recipient, but the follow-up templates could not be saved: ${tpl.message}`;
   }
 
-  return reply(
+  return askSchedule(
+    state,
     { ...ctx, step: "schedule", saved: { added, rejected, failedEmails } },
     [
       `New draft campaign **${ctx.name}** created with **${added}** recipients, each with their own subject and email. **${ctx.source?.name ?? "The original campaign"}** was not changed.`,
@@ -559,7 +564,7 @@ export async function savePersonalized(state: AgentGraphStateType, ctx: Campaign
       missingFollowUps ? `- ${missingFollowUps} recipients have fewer follow-ups (theirs did not pass the checks).` : "",
       trimmedRows ? `- ${trimmedRows} rows had very long columns dropped to fit the backend's size limit (the emails are complete).` : "",
       "",
-      "**When should it be sent?** Reply **now**, or a date and time (e.g. *tomorrow 10am*, *kal subah 9 baje*, *15 Nov 3pm*).",
+      SCHEDULE_QUESTION,
     ].filter(Boolean).join("\n"),
     { activeCampaignId: campaignId },
   );
