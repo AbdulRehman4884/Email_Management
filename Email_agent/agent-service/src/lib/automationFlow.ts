@@ -29,8 +29,9 @@
 
 import type { AgentGraphStateType } from "../graph/state/agentGraph.state.js";
 import { getOpenAIService } from "../services/openai.service.js";
-import { AUTOMATION_EMAILS_PROMPT, COLUMN_READER_PROMPT } from "../prompts/campaignCreation.prompt.js";
+import { AUTOMATION_EMAILS_PROMPT, AUTOMATION_SCHEDULE_PROMPT, COLUMN_READER_PROMPT } from "../prompts/campaignCreation.prompt.js";
 import {
+  afterRun,
   deleteJob,
   isRunningHere,
   loadJob,
@@ -40,7 +41,7 @@ import {
   type GeneratedEmail,
 } from "../services/campaignCreationJob.service.js";
 import { guessLayout, layoutFromLlm, recipientKey, recipientsFromTable, type CampaignRecipient } from "./campaignCreationTable.js";
-import { authOf, BACK_RE, callTool, KEEP_RE } from "./campaignCreationFlow.js";
+import { authOf, BACK_RE, callTool, hasPurpose, KEEP_RE, SUBJECT_QUESTION } from "./campaignCreationFlow.js";
 import { BACK_REPLY, CANCEL_REPLY, KEEP_REPLY, NUMBER_REPLY, understandReply, type StepGuide } from "./replyUnderstanding.js";
 import { fillPlaceholders, offerFromEmails, purposeFromCampaign, signerOf } from "./personalizeEmailsFlow.js";
 import { htmlToBody, normalizeBody, phraseHits, splitBody } from "./emailRealism.js";
@@ -75,8 +76,10 @@ function envelope(status: "success" | "needs_input" | "error", message: string, 
 /** Create steps with a "Previous step" button. Once the automation exists, only the review can go back (to the purpose). */
 const BACK_STEPS = new Set<AutomationFlowState["step"]>(["target", "template", "plan", "smtp", "purpose", "sender", "review"]);
 function canGoBack(ctx: AutomationFlowState): boolean {
+  if (ctx.mode === "builder") return BUILDER_BACK.has(ctx.step);
   return ctx.mode === "create" && BACK_STEPS.has(ctx.step) && (!ctx.automationId || ctx.step === "review");
 }
+const BUILDER_BACK = new Set<AutomationFlowState["step"]>(["purpose", "instructions", "subject", "sender", "review", "schedule"]);
 
 function reply(ctx: AutomationFlowState, message: string, extra: Patch = {}): Patch {
   return {
@@ -608,6 +611,9 @@ export async function handleAutomations(state: AgentGraphStateType): Promise<Pat
   const msg = state.userMessage.trim();
   const ctx = liveAutomationFlow(state.automationFlow);
   try {
+    // The web builder's "Write with AI": starts the builder flow, whatever was open.
+    const handoff = HANDOFF_RE.exec(msg);
+    if (handoff) return await startBuilder(state, auth, Number(handoff[1]), handoff[2]?.trim());
     if (ctx) return await continueFlow(state, auth, ctx, msg);
     return (await manage(state, auth, msg)) ?? (await summary(state, auth));
   } catch (err) {
@@ -933,6 +939,8 @@ export function applyEmails(steps: Obj[], emails: Array<{ subject: string; body:
   emailSlots(copy).forEach((slot, n) => {
     let target: Obj = copy[slot.path[0] as number]!;
     if (slot.path.length > 1) target = arr(((target.outcomes ?? {}) as Record<string, Obj[]>)[slot.path[2] as string])[slot.path[3] as number]!;
+    // The agent's text replaces a builder AI template (otherwise the AI would write over it when sending).
+    delete target.aiTemplate;
     if (perRecipient) {
       target.subject = "";
       target.body = `{{ai_followup_${n + 1}}}`;
@@ -990,6 +998,8 @@ async function writeTemplates(ctx: AutomationFlowState, slots: ReturnType<typeof
           target: ctx.target?.name ?? "",
           emails: slots.map((s) => ({ role: s.role, needs_subject: s.needsSubject, original_text: s.hint, days_since_previous: s.daysBefore })),
           allowed_placeholders: ALLOWED[ctx.kind ?? "form"].map((p) => `{{${p}}}`),
+          ...(ctx.instructions ? { user_instructions: ctx.instructions } : {}),
+          ...(ctx.subjectInstructions ? { subject_instructions: ctx.subjectInstructions } : {}),
           ...(instruction ? { change_request: instruction } : {}),
           ...(feedback ? { feedback: `Fix these problems: ${feedback.join(" | ")}` } : {}),
         }),
@@ -1040,18 +1050,23 @@ async function writeEmails(state: AgentGraphStateType, auth: AuthContext, ctx: A
     const key = automationJobKey(state);
     const job = await loadJob(key);
     if (!job) return reviewOrAsk({ ...ctx, perRecipient: false }, written.issues);
+    const style = [ctx.instructions, instruction].filter(Boolean).join("\n\nChange: ");
     job.kind = "followups";
     job.brief = {
       name: ctx.automationName ?? "",
       purpose: ctx.purpose ?? "",
       ...(ctx.senderName ? { senderName: ctx.senderName } : {}),
       language: "English, unless the first email is in another language",
-      ...(instruction ? { structure: instruction } : {}),
+      ...(style ? { structure: style } : {}),
       sequence: { type: "cold_outreach", count: slots.length, breakup: slots.length >= 3, short: false },
     };
+    // Builder: a change while the follow-ups are being written applies to the recipients not written yet.
+    if (ctx.mode === "builder" && isRunningHere(key)) return reviewOrAsk({ ...ctx, step: "review" }, written.issues);
     job.results = {};
     job.doneInRun = [];
     startRun(key, job, auth);
+    // Builder: no waiting. The review shows the first ones; the rest are written in the background.
+    if (ctx.mode === "builder") return reviewOrAsk({ ...ctx, step: "review" }, written.issues);
     const minutes = Math.max(1, Math.round((job.recipients.length * 8) / 3 / 60));
     return reply(
       { ...ctx, step: "writing" },
@@ -1076,6 +1091,13 @@ const REVIEW_OPTIONS = [
   "- **regenerate** — write them again · **cancel** — delete this draft automation",
 ].join("\n");
 
+const BUILDER_REVIEW_OPTIONS = [
+  "**What next?**",
+  "- **approve** — next: on which days and hours they go out",
+  "- or type a change for the emails (e.g. *make them shorter*, *mention the free consultation*)",
+  "- **regenerate** — write them again · **back** — previous step · **cancel** — stop (the automation stays as it was)",
+].join("\n");
+
 async function reviewText(ctx: AutomationFlowState, steps: Obj[] | undefined, job: CreationJob | undefined, issues: string[]): Promise<string> {
   const lines = [`**${ctx.automationName ?? "Your automation"}** — ${ctx.kind === "campaign" ? "campaign follow-ups" : "form leads"}${ctx.target ? ` for **${ctx.target.name}**` : ""}`, ""];
   if (steps) {
@@ -1086,7 +1108,7 @@ async function reviewText(ctx: AutomationFlowState, steps: Obj[] | undefined, jo
     const items = job.recipients.map((r) => ({ r, e: job.results[recipientKey(r)] }));
     const ok = items.filter((x) => x.e && !x.e.error && (x.e.followUps?.length ?? 0) > 0);
     const failed = items.length - ok.length;
-    lines.push(`Follow-ups written for **${ok.length}/${items.length}** recipients, each from their own first email.`);
+    lines.push(`Follow-ups written for **${ok.length}/${items.length}** recipients, each from their own first email.${job.status === "running" ? " The rest are being written in the background — you can go on." : ""}`);
     if (failed) lines.push(`${failed} get the general follow-ups below instead (their first email was missing or the checks kept failing).`);
     lines.push("");
     for (const x of ok.slice(0, 2)) {
@@ -1099,7 +1121,7 @@ async function reviewText(ctx: AutomationFlowState, steps: Obj[] | undefined, jo
     lines.push(`*${e.role[0]!.toUpperCase()}${e.role.slice(1)}*${e.subject ? ` — **Subject:** ${e.subject}` : ""}`, quote(e.body), "");
   }
   if (issues.length) lines.push(`*Some checks did not pass after 3 tries: ${issues.slice(0, 3).join("; ")}. You can type a change, or approve as it is.*`, "");
-  lines.push("`{{first_name}}` is filled with each lead's first name when the email is sent.", "", REVIEW_OPTIONS);
+  lines.push("`{{first_name}}` is filled with each lead's first name when the email is sent.", "", ctx.mode === "builder" ? BUILDER_REVIEW_OPTIONS : REVIEW_OPTIONS);
   return lines.join("\n");
 }
 
@@ -1205,7 +1227,9 @@ async function continueFlow(state: AgentGraphStateType, auth: AuthContext, ctx: 
   // The user's own words → the reply this step understands ("call book krni ha" → the "Book a call" number).
   // The account box's answer is an answer already.
   const clear = !!state.senderChoice || CANCEL_RE.test(msg) || BACK_RE.test(msg) || KEEP_RE.test(msg) || (APPROVE_RE.test(msg) && msg.length <= 30);
-  const guide = clear ? undefined : automationGuide(ctx);
+  // A long text at a free-text step (purpose, instructions) IS the answer, word for word.
+  const longText = msg.length > 150 && ["purpose", "instructions", "subject"].includes(ctx.step);
+  const guide = clear || longText ? undefined : automationGuide(ctx);
   if (guide) {
     const understood = await understandReply(guide, msg);
     if (understood?.kind === "say") return ctx.step === "smtp" ? askAccounts(ctx, understood.message) : reply(ctx, understood.message);
@@ -1221,6 +1245,7 @@ async function continueFlow(state: AgentGraphStateType, auth: AuthContext, ctx: 
   }
 
   let out: Patch;
+  if (ctx.mode === "builder") return render(auth, state, await builderStep(state, auth, ctx, msg));
   if (ctx.mode === "create" && BACK_RE.test(msg)) return render(auth, state, await goBack(state, auth, ctx));
   switch (ctx.step) {
     case "kind": {
@@ -1364,6 +1389,33 @@ function generalFor(body: string, r: CampaignRecipient): string {
   return body.replace(/\{\{\s*first_name\s*\}\}/gi, r.firstName ?? "there").replace(/\{\{\s*name\s*\}\}/gi, r.name ?? "there").replace(/\{\{\s*company\s*\}\}/gi, r.company ?? "your team");
 }
 
+/** Every recipient of the draft campaign saved again: their row unchanged + their own follow-ups (or the general ones). */
+async function saveFollowUpRows(job: CreationJob, ctx: AutomationFlowState, auth: AuthContext): Promise<{ ok: true; note: string } | { ok: false; message: string }> {
+  const general = (ctx.emails ?? []).map((e) => e.body);
+  let own = 0;
+  const rows = job.recipients.map((r) => {
+    const e: GeneratedEmail | undefined = job.results[recipientKey(r)];
+    const mine = e && !e.error && (e.followUps?.length ?? 0) >= general.length ? e.followUps!.map((f) => f.body) : undefined;
+    if (mine) own++;
+    return recipientRow(r.email, job.rawFields?.[recipientKey(r)] ?? { name: r.name ?? null, fields: r.fields }, mine ?? general.map((g) => generalFor(g, r)));
+  });
+  const campaignId = String(ctx.target!.id);
+  const cleared = await read("delete_campaign_recipients", { campaignId }, auth);
+  if (!cleared.ok) return { ok: false, message: `I could not update the campaign's recipients: ${cleared.message}. Nothing was changed.` };
+  const savedRows = await read("save_csv_recipients", { campaignId, rows, allowDuplicates: true }, auth);
+  const added = savedRows.ok ? num(savedRows.data.added) : 0;
+  if (!savedRows.ok || added === 0) {
+    log.error({ campaignId, rows: rows.length, added }, "automation: saving recipients again failed");
+    return { ok: false, message: `Saving the recipients again did not work${savedRows.ok ? "" : `: ${savedRows.message}`}.` };
+  }
+  // The backend skips addresses that unsubscribed or bounced since the upload.
+  const skipped = rows.length - added;
+  return {
+    ok: true,
+    note: `${own} recipients got their own follow-ups${rows.length - own ? `, ${rows.length - own} the general ones` : ""}.${skipped > 0 ? ` ${skipped} were not saved again (unsubscribed or bounced meanwhile).` : ""}`,
+  };
+}
+
 async function save(state: AgentGraphStateType, auth: AuthContext, ctx: AutomationFlowState): Promise<Patch> {
   const steps = await currentSteps(auth, ctx.automationId!);
   if (!steps) return reply(ctx, "I could not read the automation. Reply **approve** to try again, or **cancel**.");
@@ -1383,29 +1435,9 @@ async function save(state: AgentGraphStateType, auth: AuthContext, ctx: Automati
   if (ctx.perRecipient && ctx.target) {
     const job = await loadJob(automationJobKey(state));
     if (!job?.rawFields) return reply(ctx, "I lost the recipients' follow-ups (they may have expired). Say **regenerate**, or **cancel**.");
-    const general = (ctx.emails ?? []).map((e) => e.body);
-    let own = 0;
-    const rows = job.recipients.map((r) => {
-      const e: GeneratedEmail | undefined = job.results[recipientKey(r)];
-      const mine = e && !e.error && (e.followUps?.length ?? 0) >= general.length ? e.followUps!.map((f) => f.body) : undefined;
-      if (mine) own++;
-      return recipientRow(r.email, job.rawFields![recipientKey(r)] ?? { name: r.name ?? null, fields: r.fields }, mine ?? general.map((g) => generalFor(g, r)));
-    });
-    const campaignId = String(ctx.target.id);
-    const cleared = await read("delete_campaign_recipients", { campaignId }, auth);
-    if (!cleared.ok) return reply(ctx, `I could not update the campaign's recipients: ${cleared.message}\n\nNothing was changed. Reply **approve** to try again, or **cancel**.`);
-    const savedRows = await read("save_csv_recipients", { campaignId, rows, allowDuplicates: true }, auth);
-    const added = savedRows.ok ? num(savedRows.data.added) : 0;
-    if (!savedRows.ok || added === 0) {
-      log.error({ campaignId, rows: rows.length, added }, "automation: saving recipients again failed");
-      return reply(
-        ctx,
-        `Saving the recipients again did not work${savedRows.ok ? "" : `: ${savedRows.message}`}. Reply **approve** to try again — I still have every recipient's row.`,
-      );
-    }
-    // The backend skips addresses that unsubscribed or bounced since the upload.
-    const skipped = rows.length - added;
-    savedNote = `${own} recipients got their own follow-ups${rows.length - own ? `, ${rows.length - own} the general ones` : ""}.${skipped > 0 ? ` ${skipped} were not saved again (unsubscribed or bounced meanwhile).` : ""}`;
+    const saved = await saveFollowUpRows(job, ctx, auth);
+    if (!saved.ok) return reply(ctx, `${saved.message} Reply **approve** to try again — I still have every recipient's row.`);
+    savedNote = saved.note;
   }
 
   const updated = await read("update_automation", { automationId: ctx.automationId, steps: finalSteps }, auth);
@@ -1459,4 +1491,300 @@ async function startEdit(state: AgentGraphStateType, auth: AuthContext, a: Autom
   };
   const out = await writeEmails(state, auth, ctx, instruction.length >= 4 ? instruction : undefined);
   return render(auth, state, { ...out, campaignCreation: undefined });
+}
+
+// ── From the web builder ("Write with AI") ───────────────────────────────────
+//
+// The builder saves the user's manual settings, then opens the chat with "Continue automation #<id> with the AI
+// agent". The agent shows those settings in one box and asks what "create campaign" asks (purpose, writing
+// instructions, subject lines, sender), writes every email (draft campaign: each recipient's own follow-ups in the
+// background), then the days / hours, then saves. The steps, waits, calls, tags, stages and accounts stay as set.
+
+const HANDOFF_RE = /^continue automation #(\d{1,9}) with the ai agent(?:\s*[—–-]\s*wish:\s*([\s\S]{1,600}?))?\s*$/i;
+
+/** The builder's handoff message (it starts the builder flow, even while another flow is open). */
+export function isBuilderHandoff(message: string): boolean {
+  return HANDOFF_RE.test(message.trim());
+}
+
+const DAY_NAMES = ["", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+/** "Mon–Fri, 09:00–17:00", "every day, any time". */
+export function scheduleText(s: AutomationFlowState["schedule"]): string {
+  const days = [...new Set(s?.weekdays ?? [])].filter((d) => d >= 1 && d <= 7).sort((a, b) => a - b);
+  const range = days.length > 2 && days.every((d, i) => i === 0 || d === days[i - 1]! + 1);
+  const dayText = days.length === 0 || days.length === 7 ? "every day" : range ? `${DAY_NAMES[days[0]!]}–${DAY_NAMES[days[days.length - 1]!]}` : days.map((d) => DAY_NAMES[d]).join(", ");
+  const hours = s?.start && s?.end ? `${s.start.slice(0, 5)}–${s.end.slice(0, 5)}` : "any time";
+  return `${dayText}, ${hours}`;
+}
+
+const BUILDER_INSTRUCTIONS_QUESTION = [
+  "**How should these emails be written?** Give me your instructions once — structure, tone, length, what to say. Write as much as you like; I follow all of it.",
+  "Or reply **default** to use my standard style.",
+].join("\n");
+
+const scheduleQuestion = (ctx: AutomationFlowState) =>
+  `**On which days and hours may these emails go out?** e.g. *Mon–Fri 9:00–17:00*, *every day*, or *any time*.\n\nNow: **${scheduleText(ctx.schedule)}** — reply **keep** to leave it.`;
+
+async function startBuilder(state: AgentGraphStateType, auth: AuthContext, id: number, wish?: string): Promise<Patch> {
+  const got = await read("get_automation", { automationId: id }, auth);
+  if (!got.ok) return answer(`I could not open that automation: ${got.message}`, { campaignCreation: undefined });
+  const raw = (got.data.automation ?? got.data) as Obj;
+  const a = toAutomation(raw);
+  const slots = emailSlots(a.steps);
+  if (slots.length === 0) {
+    return answer(`**${a.name}** has no email step yet. Add an email step in the builder, then press **Write with AI** again.`, { campaignCreation: undefined });
+  }
+  const campaign = a.usedByCampaigns.find((c) => ["draft", "scheduled"].includes(c.status ?? "")) ?? a.usedByCampaigns[0];
+  const form = a.usedBy[0];
+  const target =
+    a.kind === "campaign"
+      ? campaign ? { type: "campaign" as const, id: campaign.id, name: campaign.name, status: campaign.status ?? "" } : undefined
+      : form ? { type: "form" as const, id: form.id, name: form.name } : undefined;
+
+  // The accounts by address (form automations; a campaign's follow-ups use the campaign's account).
+  let smtpLabel: string | undefined;
+  if (a.kind === "form") {
+    const ids = Array.isArray(raw.smtpSettingIds) && raw.smtpSettingIds.length ? (raw.smtpSettingIds as unknown[]).map(num) : a.smtpSettingsId ? [a.smtpSettingsId] : [];
+    const accounts = ids.length ? await read("get_smtp_settings", {}, auth) : undefined;
+    const byId = new Map((accounts?.ok ? arr(accounts.data.accounts) : []).map((x) => [num(x.id), str(x.fromEmail)]));
+    smtpLabel = ids.map((i) => byId.get(i) || `account #${i}`).join(", ") || undefined;
+  }
+  const weekdays = Array.isArray(raw.sendWeekdays) ? (raw.sendWeekdays as unknown[]).map(num).filter((d) => d >= 1 && d <= 7) : null;
+  const schedule = {
+    weekdays: weekdays && weekdays.length ? weekdays : null,
+    start: str(raw.dailySendWindowStart) || null,
+    end: str(raw.dailySendWindowEnd) || null,
+  };
+  const ctx: AutomationFlowState = {
+    step: "confirm",
+    mode: "builder",
+    kind: a.kind,
+    automationId: a.id,
+    automationName: a.name,
+    wasActive: a.isActive,
+    ...(target ? { target } : {}),
+    ...(smtpLabel ? { smtpLabel } : {}),
+    schedule,
+    askSubject: slots.some((x) => x.needsSubject),
+    ...(wish ? { wish: wish.slice(0, 600) } : {}),
+    atIso: new Date().toISOString(),
+  };
+  const forText = target
+    ? `${target.type} **${target.name}**${target.type === "campaign" && "status" in target && target.status ? ` (${target.status})` : ""}`
+    : a.kind === "campaign" ? "no campaign yet" : "no form yet";
+  const lines = [
+    "**Your automation from the builder** — everything you set is kept; I write the emails.",
+    "",
+    `- **Name:** ${a.name}`,
+    `- **Type:** ${a.kind === "campaign" ? "Campaign follow-ups" : "New leads from a form"}`,
+    `- **For:** ${forText}`,
+    `- **Email account(s):** ${a.kind === "campaign" ? "the campaign's own account" : smtpLabel ?? "not set"}`,
+    `- **Steps:**`,
+    ...outlineSteps(a.steps).map((s, i) => `  ${i + 1}. ${s}`),
+    `- **Send:** ${scheduleText(schedule)}`,
+    `- **Status:** ${a.isActive ? "on" : "off"}`,
+    ...(wish ? [`- **Your wish for the AI:** *${wish.slice(0, 300)}*`] : []),
+    "",
+    `Reply **continue** to write the ${plural(slots.length, "email")}, or change these settings in the builder first.`,
+  ];
+  return reply(ctx, lines.join("\n"), { campaignCreation: undefined });
+}
+
+const CONTINUE_RE = /^(continue|go on|go ahead|next|start|write|yes|yep|ok|okay|sure|haan|han|ji|theek|thik|theek hai|chalo|aage|aagay|likho|done)\b/i;
+const DEFAULT_RE = /^(default|standard|skip|no|none|nahi|nahin|koi nahi|your choice|aap dekh lo|tum dekh lo)$/i;
+
+function builderPurposeQuestion(ctx: AutomationFlowState): string {
+  const now = ctx.purpose ? `\n\nFrom the campaign: *${ctx.purpose.slice(0, 300)}* — reply **keep** to use it.` : "";
+  return `${purposeQuestion(ctx)}${now}`;
+}
+
+/** Subject lines are asked only when an email of the automation has its own subject (follow-ups reply in the thread). */
+function afterBuilderInstructions(state: AgentGraphStateType, auth: AuthContext, ctx: AutomationFlowState): Promise<Patch> | Patch {
+  if (!ctx.askSubject) return builderSender(state, auth, ctx);
+  return reply({ ...ctx, step: "subject" }, SUBJECT_QUESTION);
+}
+
+async function builderSender(state: AgentGraphStateType, auth: AuthContext, ctx: AutomationFlowState): Promise<Patch> {
+  const sender = state.senderDefaults?.fromName?.trim().split(/\s+/)[0] || ctx.senderName;
+  if (!sender) return reply({ ...ctx, step: "sender" }, "**What first name should sign the emails?** (e.g. *Your Name*)");
+  return writeEmails(state, auth, { ...ctx, senderName: sender });
+}
+
+async function builderStep(state: AgentGraphStateType, auth: AuthContext, ctx: AutomationFlowState, msg: string): Promise<Patch> {
+  if (BACK_RE.test(msg)) return builderBack(ctx);
+  switch (ctx.step) {
+    case "confirm": {
+      if (!CONTINUE_RE.test(msg) && !APPROVE_RE.test(msg)) return reply(ctx, "Reply **continue** to write the emails, or **cancel** to stop.");
+      let next = ctx;
+      // A draft campaign: every recipient gets their own follow-ups (read now, written after the questions).
+      if (ctx.kind === "campaign" && ctx.target && ctx.perRecipient === undefined) {
+        const c = await loadCampaign(auth, ctx, automationJobKey(state));
+        next = { ...ctx, perRecipient: c.perRecipient, ...(c.purpose ? { purpose: c.purpose } : {}), ...(c.signer && !ctx.senderName ? { senderName: c.signer } : {}) };
+      }
+      return reply({ ...next, step: "purpose" }, builderPurposeQuestion(next));
+    }
+    case "purpose": {
+      if (KEEP_RE.test(msg) && ctx.purpose) return reply({ ...ctx, step: "instructions" }, instructionsQuestion(ctx));
+      if (msg.length < 3) return reply(ctx, "Please tell me in a sentence what you offer.");
+      // Only how to write the emails, not what is offered: asked once more; that text is kept and still used.
+      if (ctx.purposeNotes === undefined && !(await hasPurpose(msg))) {
+        return reply(
+          { ...ctx, purposeNotes: msg.slice(0, 4000) },
+          [
+            "Got it — I've kept that and will follow it when writing. 👍",
+            "",
+            "But first, in a sentence or two: **what do you offer?** — or reply **continue** to go on with what you sent.",
+          ].join("\n"),
+        );
+      }
+      const notes = ctx.purposeNotes;
+      const purpose = !notes ? msg.slice(0, 4000) : CONTINUE_RE.test(msg) && msg.length <= 20 ? notes : `${msg}\n\nThe user's notes:\n${notes}`.slice(0, 4000);
+      return reply({ ...ctx, step: "instructions", purpose }, instructionsQuestion(ctx));
+    }
+    case "instructions": {
+      if (KEEP_RE.test(msg) && (ctx.instructions || ctx.wish)) return afterBuilderInstructions(state, auth, { ...ctx, instructions: ctx.instructions ?? ctx.wish });
+      if (DEFAULT_RE.test(msg)) {
+        const { instructions: _old, ...rest } = ctx;
+        return afterBuilderInstructions(state, auth, rest);
+      }
+      if (msg.length < 4) return reply(ctx, `Please describe how the emails should be written, or reply **default**.\n\n${instructionsQuestion(ctx)}`);
+      return afterBuilderInstructions(state, auth, { ...ctx, instructions: msg.slice(0, 4000) });
+    }
+    case "subject": {
+      if (KEEP_RE.test(msg) && ctx.subjectInstructions) return builderSender(state, auth, ctx);
+      if (DEFAULT_RE.test(msg)) {
+        const { subjectInstructions: _old, ...rest } = ctx;
+        return builderSender(state, auth, rest);
+      }
+      if (msg.length < 3) return reply(ctx, `Please describe the subject lines you want, or reply **default**.\n\n${SUBJECT_QUESTION}`);
+      return builderSender(state, auth, { ...ctx, subjectInstructions: msg.slice(0, 1500) });
+    }
+    case "sender": {
+      const name = msg.replace(/^["“']|["”']$/g, "").trim();
+      if (!/^[\p{L}][\p{L} .'-]{0,40}$/u.test(name)) return reply(ctx, "Please send just the first name that should sign the emails (e.g. *Your Name*).");
+      return writeEmails(state, auth, { ...ctx, senderName: name.split(/\s+/)[0] });
+    }
+    case "review": {
+      if (/^(regenerate|redo|again|dobara)\b/i.test(msg)) return writeEmails(state, auth, ctx, ctx.instruction);
+      if (APPROVE_RE.test(msg) && msg.length <= 30) return reply({ ...ctx, step: "schedule" }, scheduleQuestion(ctx));
+      if (msg.length >= 4) return writeEmails(state, auth, ctx, msg.slice(0, 600));
+      return reviewOrAsk(ctx, []);
+    }
+    case "schedule": {
+      const schedule = await readSchedule(msg, ctx.schedule);
+      if (!schedule) return reply(ctx, `I could not read days or hours from that.\n\n${scheduleQuestion(ctx)}`);
+      return finishBuilder(state, auth, { ...ctx, schedule });
+    }
+    default:
+      return reply(ctx, "Please answer the last question, or say **cancel** to stop.");
+  }
+}
+
+function instructionsQuestion(ctx: AutomationFlowState): string {
+  const now = ctx.instructions
+    ? `\n\nNow: *"${ctx.instructions.slice(0, 300)}"* — reply **keep** to use it.`
+    : ctx.wish
+      ? `\n\nYour wish from the builder: *"${ctx.wish.slice(0, 300)}"* — reply **keep** to use it.`
+      : "";
+  return `${BUILDER_INSTRUCTIONS_QUESTION}${now}`;
+}
+
+/** One step back in the builder flow (nothing is saved before the last step). */
+function builderBack(ctx: AutomationFlowState): Promise<Patch> | Patch {
+  switch (ctx.step) {
+    case "purpose":
+      return reply({ ...ctx, step: "confirm" }, "Back to your settings. Reply **continue** to write the emails, or change them in the builder.");
+    case "instructions":
+      return reply({ ...ctx, step: "purpose" }, builderPurposeQuestion(ctx));
+    case "subject":
+      return reply({ ...ctx, step: "instructions" }, instructionsQuestion(ctx));
+    case "sender":
+    case "review":
+      if (!ctx.askSubject) return reply({ ...ctx, step: "instructions" }, instructionsQuestion(ctx));
+      return reply({ ...ctx, step: "subject" }, `${SUBJECT_QUESTION}${ctx.subjectInstructions ? `\n\nNow: *"${ctx.subjectInstructions.slice(0, 200)}"* — reply **keep** to use it.` : ""}`);
+    case "schedule":
+      return reviewOrAsk({ ...ctx, step: "review" }, []);
+    default:
+      return reply(ctx, "This is the first step — there is nothing before it.");
+  }
+}
+
+/** "Mon–Fri 9 to 5" / "any time" / "keep" → the schedule; undefined when nothing can be read. */
+export async function readSchedule(msg: string, now: AutomationFlowState["schedule"]): Promise<NonNullable<AutomationFlowState["schedule"]> | undefined> {
+  const current = now ?? { weekdays: null, start: null, end: null };
+  if (KEEP_RE.test(msg) || /^(same|as it is|wahi|waisa hi|same as now)$/i.test(msg.trim())) return current;
+  if (/^(any\s*time|anytime|always|every day,? any time|kabhi bhi|har waqt)$/i.test(msg.trim())) return { weekdays: null, start: null, end: null };
+  const openai = getOpenAIService();
+  if (!openai) return undefined;
+  try {
+    const a = await openai.completeJson(AUTOMATION_SCHEDULE_PROMPT, JSON.stringify({ message: msg.slice(0, 300), now: scheduleText(current) }), 0);
+    if (a.status === "keep") return current;
+    if (a.status !== "ok") return undefined;
+    const hhmm = (v: unknown) => (typeof v === "string" && /^\d{1,2}:\d{2}$/.test(v.trim()) ? v.trim().padStart(5, "0") : null);
+    const days = Array.isArray(a.weekdays) ? [...new Set(a.weekdays.map(Number).filter((d) => Number.isInteger(d) && d >= 1 && d <= 7))].sort((x, y) => x - y) : [];
+    const start = hhmm(a.start);
+    const end = hhmm(a.end);
+    return { weekdays: days.length && days.length < 7 ? days : null, start: start && end ? start : null, end: start && end ? end : null };
+  } catch (err) {
+    log.warn({ err: (err as Error).message }, "automation schedule could not be read");
+    return undefined;
+  }
+}
+
+/**
+ * Saves the emails and the days / hours on the automation. Per-recipient follow-ups still being written are saved
+ * on the campaign by themselves when the last one is done (the user does not wait). Then: turn it on (approval).
+ */
+async function finishBuilder(state: AgentGraphStateType, auth: AuthContext, ctx: AutomationFlowState): Promise<Patch> {
+  const steps = await currentSteps(auth, ctx.automationId!);
+  if (!steps) return reply(ctx, "I could not read the automation. Reply **keep** to try again, or **cancel**.");
+  const finalSteps = applyEmails(steps, ctx.emails ?? [], !!ctx.perRecipient);
+  const s = ctx.schedule ?? { weekdays: null, start: null, end: null };
+  const updated = await read(
+    "update_automation",
+    { automationId: ctx.automationId, steps: finalSteps, sendWeekdays: s.weekdays, dailySendWindowStart: s.start, dailySendWindowEnd: s.end },
+    auth,
+  );
+  if (!updated.ok) return reply(ctx, `I could not save the automation: ${updated.message}\n\nReply **keep** to try again, or **cancel**.`);
+
+  let note = "";
+  if (ctx.perRecipient && ctx.target) {
+    const key = automationJobKey(state);
+    const saveRows = async (job: CreationJob, a: AuthContext): Promise<void> => {
+      // The campaign must still be a draft: its recipients are saved again.
+      const info = await read("get_campaign_automation", { campaignId: ctx.target!.id }, a);
+      if (info.ok && info.data.canChange === false) {
+        log.warn({ campaignId: ctx.target!.id }, "automation: campaign started meanwhile — follow-ups not saved on the recipients");
+        return;
+      }
+      const r = await saveFollowUpRows(job, ctx, a);
+      log.info({ campaignId: ctx.target!.id, ok: r.ok, note: r.ok ? r.note : r.message }, "automation: per-recipient follow-ups saved");
+      await deleteJob(key);
+    };
+    if (afterRun(key, saveRows)) {
+      const job = await loadJob(key);
+      note = `Each recipient's follow-ups are still being written (**${job?.doneInRun.length ?? 0}/${job?.recipients.length ?? 0}**) — they are saved on the campaign by themselves when the last one is done. Don't start the campaign before that.`;
+    } else {
+      const job = await loadJob(key);
+      if (!job) return reply(ctx, "I lost the recipients' follow-ups (they may have expired). Go **back** and say **regenerate**, or **cancel**.");
+      const r = await saveFollowUpRows(job, ctx, auth);
+      if (!r.ok) return reply(ctx, `${r.message} Reply **keep** to try again.`);
+      note = r.note;
+      await deleteJob(key);
+    }
+  }
+
+  const head = `**${ctx.automationName}** is saved: its emails and **${scheduleText(s)}**. ${note}`.trim();
+  if (ctx.wasActive) return answer(`${head}\n\nIt is **on** — leads get the new emails from their next email.`);
+  const confirm = [
+    head,
+    "",
+    ctx.kind === "campaign"
+      ? "**Turn it on now?** When the campaign has sent its first email to someone, the follow-ups go out by themselves on the planned days, as replies in the same thread. They stop when the person replies, unsubscribes or bounces."
+      : `**Turn it on now?** Every new lead from ${ctx.target ? "the form" : "a form using it"} then gets these emails by itself${ctx.smtpLabel ? `, sent from **${ctx.smtpLabel}**` : ""}.`,
+    "",
+    "If you cancel, it stays off — say **turn on <name>** any time.",
+  ].join("\n");
+  return { ...approval("update_automation", { automationId: ctx.automationId, isActive: true }, confirm), automationFlow: undefined };
 }

@@ -25,7 +25,7 @@ import {
   type AutomationRow,
 } from "../automationFlow.js";
 import { loadJob } from "../../services/campaignCreationJob.service.js";
-import { AUTOMATION_EMAILS_PROMPT, COLUMN_READER_PROMPT, FOLLOWUP_WRITER_PROMPT, REPLY_UNDERSTANDING_PROMPT } from "../../prompts/campaignCreation.prompt.js";
+import { AUTOMATION_EMAILS_PROMPT, AUTOMATION_SCHEDULE_PROMPT, COLUMN_READER_PROMPT, FOLLOWUP_WRITER_PROMPT, PURPOSE_CHECK_PROMPT, REPLY_UNDERSTANDING_PROMPT } from "../../prompts/campaignCreation.prompt.js";
 import type { AgentGraphStateType } from "../../graph/state/agentGraph.state.js";
 
 const ok = (data: unknown) => ({ data: { success: true, data } });
@@ -461,6 +461,99 @@ describe("automations in chat", () => {
     const p = await handleAutomations(state({ userMessage: "cancel", automationFlow: { step: "review", mode: "create", automationId: 40, atIso: new Date().toISOString() } }));
     expect(mockDispatch).toHaveBeenCalledWith("delete_automation", { automationId: 40 }, expect.anything());
     expect(msgOf(p)).toMatch(/draft automation was deleted/);
+    expect(p.automationFlow).toBeUndefined();
+  });
+});
+
+describe("automation from the web builder (\"Write with AI\")", () => {
+  beforeEach(() => {
+    mockDispatch.mockReset();
+    mockCompleteJson.mockReset();
+  });
+
+  it("shows the builder's settings in one box, asks the campaign questions, writes every email, then days/hours, saves and asks to turn on", async () => {
+    const STEPS = [
+      { id: "w1", type: "email", subject: "Thanks, {{first_name}}", body: "Hi {{first_name}},\n\nThanks for contacting us.\n\nBest regards" },
+      { id: "wt", type: "wait", amount: 2, unit: "days" },
+      { id: "f1", type: "email", subject: "", body: "Hi {{first_name}},\n\nA quick follow-up.\n\nBest" },
+      { id: "wt2", type: "wait", amount: 3, unit: "days" },
+      { id: "f2", type: "email", subject: "", body: "Hi {{first_name}},\n\nLast note.\n\nBest" },
+    ];
+    const updates: Array<Record<string, unknown>> = [];
+    mockDispatch.mockImplementation(async (tool: string, args: Record<string, unknown>) => {
+      if (tool === "get_automation") {
+        return ok({ automation: {
+          id: 7, name: "Website leads", kind: "form", isActive: false, smtpSettingsId: 1, smtpSettingIds: [1, 2], steps: STEPS,
+          usedBy: [{ id: 4, name: "Contact us" }], usedByCampaigns: [], counts: {},
+          sendWeekdays: [1, 2, 3, 4, 5], dailySendWindowStart: "09:00", dailySendWindowEnd: "17:00",
+        } });
+      }
+      if (tool === "get_smtp_settings") return ok({ accounts: [{ id: 1, fromEmail: "a@x.io" }, { id: 2, fromEmail: "b@x.io" }] });
+      if (tool === "update_automation") {
+        updates.push(args);
+        return ok({ automation: { id: 7 } });
+      }
+      return ok({});
+    });
+    let writerInput: Record<string, unknown> = {};
+    mockCompleteJson.mockImplementation(async (system: string, user: string) => {
+      if (system === PURPOSE_CHECK_PROMPT) return { has_purpose: /we build/i.test((JSON.parse(user) as { answer: string }).answer) };
+      if (system === AUTOMATION_EMAILS_PROMPT) {
+        writerInput = JSON.parse(user) as Record<string, unknown>;
+        return { emails: [{ subject: "Your website quote request", body: GOOD.welcome }, { subject: "", body: GOOD.f1 }, { subject: "", body: GOOD.f2 }] };
+      }
+      if (system === AUTOMATION_SCHEDULE_PROMPT) return { status: "ok", weekdays: [1, 2, 3, 4, 5, 6], start: "10:00", end: "18:00" };
+      return {};
+    });
+
+    let p = await handleAutomations(state({ userMessage: "Continue automation #7 with the AI agent — wish: short and friendly", campaignCreation: { step: "purpose" } as never }));
+    expect(p.campaignCreation).toBeUndefined();
+    expect(p.automationFlow).toMatchObject({ mode: "builder", step: "confirm", automationId: 7, target: { type: "form", id: 4 }, askSubject: true });
+    let m = msgOf(p);
+    expect(m).toContain("**For:** form **Contact us**");
+    expect(m).toContain("a@x.io, b@x.io");
+    expect(m).toContain("Mon–Fri, 09:00–17:00");
+    expect(m).toContain("*short and friendly*");
+    const say = async (text: string) => {
+      p = await handleAutomations(state({ userMessage: text, automationFlow: p.automationFlow }));
+      m = p.formattedResponse ? msgOf(p) : "";
+    };
+
+    await say("continue");
+    expect(p.automationFlow?.step).toBe("purpose");
+    // Only a structure: asked once more.
+    await say("Write one paragraph only, start with Noticed, end with a question");
+    expect(p.automationFlow).toMatchObject({ step: "purpose", purposeNotes: "Write one paragraph only, start with Noticed, end with a question" });
+    await say("We build websites for clinics");
+    expect(p.automationFlow?.step).toBe("instructions");
+    expect(p.automationFlow?.purpose).toContain("Write one paragraph only");
+    expect(m).toContain("Your wish from the builder");
+    await say("keep");
+    expect(p.automationFlow).toMatchObject({ step: "subject", instructions: "short and friendly" });
+    // Back works in the builder flow.
+    await say("back");
+    expect(p.automationFlow?.step).toBe("instructions");
+    await say("keep");
+    await say("default");
+    expect(p.automationFlow?.step).toBe("review");
+    expect(writerInput).toMatchObject({ user_instructions: "short and friendly" });
+    expect(m).toMatch(/approve\*\* — next: on which days and hours/);
+    expect(updates).toHaveLength(0);
+
+    await say("approve");
+    expect(p.automationFlow?.step).toBe("schedule");
+    expect(m).toContain("Now: **Mon–Fri, 09:00–17:00**");
+    await say("Mon to Sat, 10 to 6");
+    // Saved: the emails in the builder's own steps (waits kept) + the new days/hours; then the turn-on card.
+    expect(updates).toHaveLength(1);
+    const saved = updates[0]!;
+    expect(saved).toMatchObject({ automationId: 7, sendWeekdays: [1, 2, 3, 4, 5, 6], dailySendWindowStart: "10:00", dailySendWindowEnd: "18:00" });
+    const steps = saved.steps as Array<Record<string, unknown>>;
+    expect(steps.map((s) => s.type)).toEqual(["email", "wait", "email", "wait", "email"]);
+    expect(steps[0]).toMatchObject({ subject: "Your website quote request", body: GOOD.welcome });
+    expect(steps[2]).toMatchObject({ subject: "", body: GOOD.f1 });
+    expect(p).toMatchObject({ toolName: "update_automation", toolArgs: { automationId: 7, isActive: true } });
+    expect(p.crmAction?.confirmText).toContain("Mon–Sat, 10:00–18:00");
     expect(p.automationFlow).toBeUndefined();
   });
 });

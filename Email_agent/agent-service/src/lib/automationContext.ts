@@ -18,7 +18,12 @@ export type AutomationFlowStep =
   | "purpose"
   | "sender"
   | "writing"
-  | "review";
+  | "review"
+  // From the web builder's "Write with AI" (mode "builder"): the settings box, then the campaign-like questions.
+  | "confirm"
+  | "instructions"
+  | "subject"
+  | "schedule";
 
 /** One email of the automation, in step order (call results included). */
 export interface FlowEmail {
@@ -31,7 +36,8 @@ export interface FlowEmail {
 
 export interface AutomationFlowState {
   step: AutomationFlowStep;
-  mode: "create" | "edit";
+  /** builder: opened from the web builder's "Write with AI"; its manual settings stay, the agent writes the emails. */
+  mode: "create" | "edit" | "builder";
   kind?: "form" | "campaign";
   /** The form or campaign it is for; none = not attached (form automations only). */
   target?: { type: "form" | "campaign"; id: number; name: string; status?: string };
@@ -62,6 +68,17 @@ export interface AutomationFlowState {
   followUpCount?: number;
   /** Last change request, shown in the review. */
   instruction?: string;
+  /** Builder: the user's writing instructions (word for word), subject-line instructions, and the purpose re-ask. */
+  instructions?: string;
+  subjectInstructions?: string;
+  /** The purpose answer was only a structure: asked once more; this text is kept and still used. */
+  purposeNotes?: string;
+  /** Builder: the "Wish for the AI" typed next to the button. */
+  wish?: string;
+  /** Builder: an email of the automation has its own subject, so the subject-line question is asked. */
+  askSubject?: boolean;
+  /** Builder: when the emails may go out (null weekdays = any day; no window = any time). */
+  schedule?: { weekdays: number[] | null; start: string | null; end: string | null };
   atIso: string;
 }
 

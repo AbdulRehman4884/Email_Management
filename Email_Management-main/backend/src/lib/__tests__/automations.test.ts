@@ -230,3 +230,43 @@ test('form automation: several email accounts (the first is smtpSettingsId); a s
   assert.deepEqual(automationSmtpIds(null, 8), [8]);
   assert.deepEqual(automationSmtpIds(null, null), []);
 });
+
+test('AI template: kept on the email step; each lead gets their own email from it; a broken answer falls back', async () => {
+  const { buildTemplateChatMessages, buildDynamicMessages, dynamicEmailProblems, writeDynamicEmail, storedTemplate, leadDetails, templateChat } = await import('../crm/automationAi.js');
+  const tpl = { guide: 'Mention their company and one problem; ask for a 15-minute call.', subject: '', example: 'Hi {{first_name}},\n\nQuick idea for {{company}}.\n\nBest' };
+
+  // Saved with the step (as JSON text); body / subject stay the fallback.
+  const v = validateAutomationInput({ name: 'f', kind: 'campaign', steps: [wait(1), { ...email('', tpl.example), aiTemplate: JSON.stringify(tpl) }] });
+  assert.ok(v.ok);
+  const step = v.ok ? (v.value.steps[1] as { aiTemplate?: string; body: string }) : undefined;
+  assert.deepEqual(storedTemplate(step?.aiTemplate, { subject: '', body: step!.body }), tpl);
+  assert.equal(storedTemplate(undefined, { subject: '', body: 'x' }), null);
+  assert.deepEqual(storedTemplate('plain guide', { subject: 's', body: 'b' }), { guide: 'plain guide', subject: 's', example: 'b' });
+
+  // The dialog: one question when the purpose is unknown, the whole template on every change.
+  const chat = buildTemplateChatMessages({ kind: 'campaign', followUpNumber: 2, needsSubject: false, context: 'Subject: AI for clinics', history: [{ role: 'user', content: 'short, friendly' }] });
+  assert.match(chat[0]!.content, /ask ONE short/);
+  assert.match(chat[1]!.content, /AI for clinics/);
+  assert.equal(chat.at(-1)!.content, 'short, friendly');
+
+  // Each lead: their real details, never placeholders.
+  const lead = { email: 'ali@acme.pk', name: 'Ali Raza', company: 'Acme', fields: leadDetails('{"City":"Lahore","ai_body":"x"}') };
+  assert.deepEqual(lead.fields, { City: 'Lahore' });
+  const m = JSON.parse(buildDynamicMessages({ kind: 'campaign', template: tpl, needsSubject: false, followUpNumber: 1, firstEmail: 'We build AI tools', lead })[1]!.content);
+  assert.equal(m.lead.first_name, 'Ali');
+  assert.equal(m.first_email_they_got, 'We build AI tools');
+  assert.deepEqual(dynamicEmailProblems({ subject: '', body: 'Hi {{first_name}}, a quick idea for your team at Acme today.' }, false), ['a placeholder is left: write the real value or leave it out']);
+
+  const saved = { a: process.env.AI_LABELING_API_KEY, o: process.env.OPENAI_API_KEY };
+  delete process.env.AI_LABELING_API_KEY;
+  process.env.OPENAI_API_KEY = 'test-key';
+  const answer = (content: object) => (async () => new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(content) } }] }), { status: 200 })) as unknown as typeof fetch;
+  const good = 'Hi Ali,\n\nA quick idea for Acme: your clinic bookings could confirm themselves. Worth a 15-minute call?\n\nBest';
+  assert.deepEqual(await writeDynamicEmail({ kind: 'campaign', template: tpl, needsSubject: false, followUpNumber: 1, firstEmail: '', lead }, answer({ subject: 'x', body: good })), { subject: '', body: good });
+  // Placeholders left twice → null (the worker sends the template's text).
+  assert.equal(await writeDynamicEmail({ kind: 'campaign', template: tpl, needsSubject: false, followUpNumber: 1, firstEmail: '', lead }, answer({ body: 'Hi {{first_name}}, quick idea for {{company}} and your team.' })), null);
+  const turn = await templateChat(1, { kind: 'form', followUpNumber: 1, needsSubject: true, context: '', history: [{ role: 'user', content: 'thank them' }] }, answer({ reply: 'Here it is', template: { ...tpl, subject: 'Thanks {{first_name}}' } }));
+  assert.deepEqual(turn, { ok: true, reply: 'Here it is', template: { ...tpl, subject: 'Thanks {{first_name}}' } });
+  if (saved.a === undefined) delete process.env.AI_LABELING_API_KEY; else process.env.AI_LABELING_API_KEY = saved.a;
+  if (saved.o === undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY = saved.o;
+});

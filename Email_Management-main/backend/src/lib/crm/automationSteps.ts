@@ -41,9 +41,16 @@ export const MAX_RESULT_STEPS = 10;
 export const MAX_CALL_RETRIES = 5;
 const MAX_SUBJECT = 255;
 const MAX_BODY = 10_000;
+/** The AI template of an email step (the guide the AI writes each lead's email from at send time). */
+const MAX_AI_TEMPLATE = 4000;
 const MAX_MESSAGE = 300;
 
-export type EmailStep = { id: string; type: 'email'; subject: string; body: string };
+/**
+ * aiTemplate (optional): the template the user finalized with the AI in the builder. Set = when this email is sent, the
+ * AI writes it for that lead from the template (automationAi.writeDynamicEmail); subject / body are the fallback text
+ * sent when the AI cannot answer.
+ */
+export type EmailStep = { id: string; type: 'email'; subject: string; body: string; aiTemplate?: string };
 export type WaitStep = { id: string; type: 'wait'; amount: number; unit: WaitUnit };
 export type RemindStep = { id: string; type: 'remind'; message: string };
 export type TagStep = { id: string; type: 'tag'; tagId: number };
@@ -110,7 +117,8 @@ function cleanResultStep(raw: unknown, p: string, errors: string[], state: { has
       if (!body) errors.push(`${p}: write the email message`);
       if (!subject && !state.hasSubject) errors.push(`${p}: write a subject (only a later email can leave it empty to reply in the same thread)`);
       if (subject) state.hasSubject = true;
-      return { id, type: 'email', subject, body };
+      const aiTemplate = plainText(src.aiTemplate, MAX_AI_TEMPLATE);
+      return { id, type: 'email', subject, body, ...(aiTemplate ? { aiTemplate } : {}) };
     }
     case 'wait':
       return { id, type: 'wait', ...cleanWait(src, p, errors) };

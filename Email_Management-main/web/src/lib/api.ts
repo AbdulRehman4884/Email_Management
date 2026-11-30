@@ -2032,7 +2032,8 @@ export type AutomationWaitUnit = 'minutes' | 'hours' | 'days';
 export type AutomationCallResult = 'interested' | 'no_answer' | 'not_interested';
 
 export type AutomationResultStep =
-  | { id: string; type: 'email'; subject: string; body: string }
+  /** aiTemplate: the template finalized with the AI (JSON of AutomationAiTemplate); the AI writes each lead's email from it when it is sent. */
+  | { id: string; type: 'email'; subject: string; body: string; aiTemplate?: string }
   | { id: string; type: 'wait'; amount: number; unit: AutomationWaitUnit }
   | { id: string; type: 'remind'; message: string }
   | { id: string; type: 'tag'; tagId: number }
@@ -2052,6 +2053,16 @@ export type AutomationStep = AutomationResultStep | AutomationCallStep;
 
 /** 'form': started by a form. 'campaign': follow-ups after a campaign's first email (only email + wait steps). */
 export type AutomationKind = 'form' | 'campaign';
+
+/** The template of one email, finalized with the AI in the builder: the AI writes each lead's email from it when sending. */
+export interface AutomationAiTemplate {
+  /** Rules the AI follows (purpose, structure, tone, length, what to personalize). */
+  guide: string;
+  /** Subject pattern; "" for a reply in the same thread. */
+  subject: string;
+  /** Example email (also sent as it is when the AI cannot answer). */
+  example: string;
+}
 
 export interface CrmAutomationSettings {
   name: string;
@@ -2141,6 +2152,19 @@ export const crmAutomationsApi = {
   /** "Write with AI": one follow-up email for the builder (nothing is saved or sent). */
   aiWrite: async (body: { automationId: number; followUpNumber: number; previous: string[]; instruction?: string }): Promise<{ subject: string; body: string }> =>
     (await api.post('/crm/automation-ai/write', body)).data,
+  /** One turn of the "Write with AI" dialog: the AI asks or proposes the email's template. Nothing is saved. */
+  aiTemplateChat: async (body: {
+    automationId: number;
+    followUpNumber: number;
+    needsSubject: boolean;
+    messages: Array<{ role: 'user' | 'assistant'; content: string }>;
+    current?: AutomationAiTemplate | null;
+  }): Promise<{ reply: string; template: AutomationAiTemplate | null }> => (await api.post('/crm/automation-ai/template-chat', body)).data,
+  /** The emails the AI would write from the template for up to 2 real leads (sample = no lead yet, a made-up one). */
+  aiTemplatePreview: async (body: { automationId: number; followUpNumber: number; needsSubject: boolean; template: AutomationAiTemplate }): Promise<{
+    samples: Array<{ to: string; subject: string; body: string; failed: boolean }>;
+    sample: boolean;
+  }> => (await api.post('/crm/automation-ai/preview', body)).data,
   getCampaign: async (campaignId: number): Promise<CampaignAutomationInfo> => (await api.get(`/crm/campaigns/${campaignId}/automation`)).data,
   setCampaign: async (campaignId: number, automationId: number | null): Promise<CampaignAutomationInfo> =>
     (await api.put(`/crm/campaigns/${campaignId}/automation`, { automationId })).data,

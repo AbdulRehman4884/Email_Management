@@ -30,6 +30,7 @@ import { getOpenAIService } from "../services/openai.service.js";
 import {
   COLUMN_READER_PROMPT,
   INSTRUCTIONS_PROMPT,
+  PURPOSE_CHECK_PROMPT,
   SCHEDULE_PARSE_PROMPT,
   TEMPLATE_SUGGEST_PROMPT,
 } from "../prompts/campaignCreation.prompt.js";
@@ -327,7 +328,10 @@ async function handleStep(state: AgentGraphStateType): Promise<Patch> {
   const answered = !!state.pendingCsvFile || !!state.scheduleChoice || !!state.senderChoice;
   const clear =
     CANCEL_RE.test(msg) || BACK_RE.test(msg) || KEEP_RE.test(msg) || (APPROVE_RE.test(msg) && msg.length <= 30);
-  const guide = answered || clear ? undefined : campaignGuide(ctx);
+  // A long text at a free-text step (purpose, email instructions, subject instructions) IS the answer, word for word:
+  // never re-read as a question, a command or a different request.
+  const longText = msg.length > 150 && ["purpose", "instructions", "subject_instructions"].includes(ctx.step);
+  const guide = answered || clear || longText ? undefined : campaignGuide(ctx);
   if (guide) {
     const understood = await understandReply(guide, msg);
     if (understood?.kind === "say") {
@@ -717,10 +721,41 @@ async function receivedPurpose(state: AgentGraphStateType, ctx: CampaignCreation
     msg = ctx.purpose;
   }
   if (msg.length < 3) return reply(ctx, "Please tell me in a sentence what this campaign is for and what you offer.");
-  const purpose = /^skip$/i.test(msg) ? `Inferred from the campaign name "${ctx.name ?? ""}"` : msg.slice(0, 4000);
+  const typed = /^skip$/i.test(msg) ? `Inferred from the campaign name "${ctx.name ?? ""}"` : msg.slice(0, 4000);
+  // Only how to write the emails, not what is offered: asked once more; the text is kept and still used.
+  if (ctx.purposeNotes === undefined && !/^skip$/i.test(msg) && !(await hasPurpose(msg))) {
+    return reply(
+      { ...ctx, purposeNotes: typed },
+      [
+        "Got it — I've kept that and will follow it when writing. 👍",
+        "",
+        "But first, in a sentence or two: **what is this campaign for, and what do you offer?**",
+        "*e.g. \"We build custom AI automation for small businesses\"* — or reply **continue** to go on with what you sent.",
+      ].join("\n"),
+    );
+  }
+  // Second answer: a purpose (plus the earlier notes), or — still none / "continue" — the notes themselves.
+  const notes = ctx.purposeNotes;
+  const purpose = !notes
+    ? typed
+    : /^(continue|go on|skip|aage|aagay|chalo|theek|ok|okay)$/i.test(msg)
+      ? notes
+      : `${typed}\n\nThe user's notes on the campaign:\n${notes}`.slice(0, 4000);
   // Once per campaign: the master writing instruction every email follows (personalize has its own settings).
   if (ctx.kind !== "personalize" && !ctx.instructionsAsked) return reply({ ...ctx, step: "instructions", purpose }, INSTRUCTIONS_QUESTION);
   return senderOrWrite(state, { ...ctx, purpose }, key);
+}
+
+/** Does the purpose answer say what the campaign is for / what is offered? Unsure or no AI → yes (never blocks). */
+export async function hasPurpose(text: string): Promise<boolean> {
+  const openai = getOpenAIService();
+  if (!openai) return true;
+  try {
+    const a = await openai.completeJson(PURPOSE_CHECK_PROMPT, JSON.stringify({ answer: text.slice(0, 4000) }), 0);
+    return a.has_purpose !== false;
+  } catch {
+    return true;
+  }
 }
 
 /** The sender's name (asked when the account has none), then the emails are written. */

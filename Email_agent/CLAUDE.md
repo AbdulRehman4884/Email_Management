@@ -173,6 +173,13 @@ Automations in chat (`lib/automationFlow.ts`, state `automationFlow`, intent `au
 automation's details, calls to make, create (kind → form/campaign → template or own plan → [account] → [offer] →
 [sender] → created OFF → emails written + checked → review → saved + attached → approval card turns it on), change
 the emails, and on/off / delete / stop lead / send now / call result / use on form (each one approval card).
+From the web builder: "Write with AI" saves the builder's settings, then opens the chat with "Continue automation #<id>
+with the AI agent [— wish: …]" (`isBuilderHandoff`, routed first in detectIntent; mode `builder`): one box with every
+setting → continue → purpose (asked once more when only a structure is given) → writing instructions (or the wish /
+default) → subject-line instructions (only when an email has its own subject) → sender → all emails written (a draft
+campaign's per-recipient follow-ups in the background) → review → days / hours (`AUTOMATION_SCHEDULE_PROMPT`) → saved with
+`update_automation` (steps, `sendWeekdays`, `dailySendWindowStart/End`); per-recipient rows are saved by themselves when the
+run ends (`afterRun`) → approval card turns it on. The builder's steps, waits, calls, tags, stages and accounts are kept.
 Form automations and scheduled campaigns get template emails with `{{first_name}}`; a DRAFT campaign gets per-recipient
 follow-ups (job kind "followups") saved on each row as `ai_followup_N` (recipients deleted and saved again, rows
 unchanged) and steps `{{ai_followup_N}}`. Automation tools are never plannable (planner.service).

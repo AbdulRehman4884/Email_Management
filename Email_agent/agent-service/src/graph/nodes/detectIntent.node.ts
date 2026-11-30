@@ -46,7 +46,7 @@ import { detectLeadGenIntent } from "../../lib/leadgenArgs.js";
 import { detectCrmActionIntent, normalizeCampaignLeadsWording, isLabelFilterAction, isReplyLabelRequest, isTagFollowUp } from "../../lib/crmActions.js";
 import { isStandaloneCommand } from "../../lib/busyWorkflow.js";
 import { isCampaignCreationActive, isChainedCampaignRequest } from "../../lib/campaignCreationFlow.js";
-import { isAutomationFlowActive, isAutomationRequest } from "../../lib/automationFlow.js";
+import { isAutomationFlowActive, isAutomationRequest, isBuilderHandoff } from "../../lib/automationFlow.js";
 import { INTENT_DOMAIN } from "../../config/intents.js";
 import { analyticsIntentFor } from "../../lib/campaignAnalytics.js";
 import { generalTopicOf } from "../../lib/generalAnswers.js";
@@ -80,6 +80,23 @@ export async function detectIntentNode(
 ): Promise<Partial<AgentGraphStateType>> {
   const { userMessage, sessionId, userId } = state;
   const normalizedRequest = normalizeCommonTypos(userMessage);
+
+  // The web builder's "Write with AI" hands its automation to the chat (any open flow gives way).
+  if (isBuilderHandoff(userMessage)) {
+    log.info({ userId, sessionId }, "detectIntent: automation from the builder");
+    return { intent: "automations", confidence: 1.0, llmExtractedArgs: undefined };
+  }
+  // ── An open campaign creation / automation flow owns every answer, FIRST ──
+  // The user's long writing or subject instructions ("Faster Donor Follow-Ups", "Create curiosity …") must never be
+  // read as a new request by the shortcuts below. Only a bare command ("show all campaigns") leaves the flow.
+  if (isCampaignCreationActive(state) && !isStandaloneCommand(userMessage)) {
+    log.info({ userId, sessionId, step: state.campaignCreation?.step }, "detectIntent: campaign creation answer");
+    return { intent: "create_campaign", confidence: 1.0, llmExtractedArgs: undefined };
+  }
+  if (isAutomationFlowActive(state) && !isStandaloneCommand(userMessage)) {
+    log.info({ userId, sessionId, step: state.automationFlow?.step }, "detectIntent: automation flow answer");
+    return { intent: "automations", confidence: 1.0, llmExtractedArgs: undefined };
+  }
 
   // Route basic CRM KPIs deterministically; campaign words such as "leads"
   // used to make these questions fall into campaign recipient selection.
@@ -130,12 +147,6 @@ export async function detectIntentNode(
   const resetBulkWorkflow =
     /\b(start a new bulk campaign workflow|create a fresh bulk job|do not reuse campaign\s+\d+|new job|reset bulk workflow|cancel current bulk workflow|start new bulk job)\b/i.test(userMessage);
 
-  // ── Chat campaign creation: every answer (and the uploaded file) belongs to the flow ──
-  // Other commands ("show all campaigns") fall through; the manager then asks to finish or cancel first.
-  if (isCampaignCreationActive(state) && !isStandaloneCommand(userMessage)) {
-    log.info({ userId, sessionId, step: state.campaignCreation?.step }, "detectIntent: campaign creation answer");
-    return { intent: "create_campaign", confidence: 1.0, llmExtractedArgs: undefined };
-  }
 
   // "list my paused campaigns" / "How many campaigns are paused?" — a list or a count, never a pause
   // request (QA P3 bugs 57/58: the word "paused" opened the pause flow; these routes used to run only
@@ -214,10 +225,6 @@ export async function detectIntentNode(
   }
 
   // ── Automations in chat: the flow's answers, and any request about automations ──
-  if (isAutomationFlowActive(state) && !isStandaloneCommand(userMessage)) {
-    log.info({ userId, sessionId, step: state.automationFlow?.step }, "detectIntent: automation flow answer");
-    return { intent: "automations", confidence: 1.0, llmExtractedArgs: undefined };
-  }
   if (isAutomationRequest(userMessage)) {
     log.info({ userId, sessionId }, "detectIntent: automation request");
     return { intent: "automations", confidence: 1.0, llmExtractedArgs: undefined };
