@@ -188,6 +188,7 @@ export function Inbox() {
   const [isSendingReply, setIsSendingReply] = useState(false);
   const userId = useAuthStore((s) => s.user?.id);
   const signature = useMemo(() => (userId ? loadSignature(userId) : ''), [userId]);
+  const [includeSignature, setIncludeSignature] = useState(true);
   const [sendReplyError, setSendReplyError] = useState<string | null>(null);
   const [readThreadOverrides, setReadThreadOverrides] = useState<Record<number, boolean>>({});
   // mobile: toggle between list and chat view (no effect on desktop)
@@ -1050,8 +1051,9 @@ export function Inbox() {
     setIsSendingReply(true);
     setSendReplyError(null);
     try {
-      await repliesApi.sendReply(anchorId, withTextSignature(replyText.trim(), signature));
+      await repliesApi.sendReply(anchorId, includeSignature ? withTextSignature(replyText.trim(), signature) : replyText.trim());
       setReplyText('');
+      setIncludeSignature(true);
       void loadNeedsReply(); // CRM step 6: the lead no longer waits
       const searchOpt = debouncedSearch ? { search: debouncedSearch } : {};
       const cf = reportingCampaignOpts;
@@ -1983,7 +1985,17 @@ export function Inbox() {
                           Send reply
                         </Button>
                       </div>
-                      {signature.trim() && <p className="mt-1 text-xs text-gray-400">Your signature is added at the end (Settings).</p>}
+                      {signature.trim() && (
+                        <label className="mt-1 inline-flex items-center gap-1.5 text-xs text-gray-500 cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={includeSignature}
+                            onChange={(e) => setIncludeSignature(e.target.checked)}
+                            className="accent-gray-700"
+                          />
+                          Add my signature
+                        </label>
+                      )}
                       {sendReplyError && <p className="mt-2 text-sm text-red-600">{sendReplyError}</p>}
                     </div>
                   ) : showComposerLoadingShell ? (
