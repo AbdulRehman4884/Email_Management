@@ -185,6 +185,8 @@ export async function deleteJob(key: string): Promise<void> {
 interface Run {
   job: CreationJob;
   cancelled: boolean;
+  /** Work to do once every recipient is written (e.g. the automation saves the follow-ups). */
+  afterDone?: Array<(job: CreationJob, auth: AuthContext) => Promise<void>>;
 }
 
 const running = new Map<string, Run>();
@@ -282,6 +284,26 @@ async function execute(key: string, run: Run, auth: AuthContext): Promise<void> 
   await persist(true);
   log.info({ key, status: job.status, done: job.doneInRun.length }, "campaign creation run finished");
   if (autoStart && job.campaignId) await startConfirmed(job, freshAuth(currentAuth));
+  if (job.status === "done") {
+    for (const fn of run.afterDone ?? []) {
+      try {
+        await fn(job, freshAuth(currentAuth));
+      } catch (err) {
+        log.error({ key, err: err instanceof Error ? err.message : String(err) }, "campaign creation: work after the run failed");
+      }
+    }
+  }
+}
+
+/**
+ * Runs `fn` when this job's background run has written every recipient. Returns false when nothing is running
+ * here (the caller does the work now). The status check and the push happen in one tick (no race with the end).
+ */
+export function afterRun(key: string, fn: (job: CreationJob, auth: AuthContext) => Promise<void>): boolean {
+  const run = running.get(key);
+  if (!run || run.cancelled || run.job.status !== "running") return false;
+  (run.afterDone ??= []).push(fn);
+  return true;
 }
 
 /**

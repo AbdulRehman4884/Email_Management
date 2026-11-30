@@ -58,6 +58,8 @@ import {
   getCampaignAutomation,
   setCampaignAutomation,
   postAiWrite,
+  postAiTemplateChat,
+  postAiTemplatePreview,
 } from '../controllers/crmAutomationsController.js';
 
 /** Mounted at /api/crm (auth + crmEnabled plan check in index.ts). */
@@ -154,5 +156,7 @@ router.post('/automation-runs/:runId/send-now', postSendNow);
 router.get('/campaigns/:id/automation', getCampaignAutomation);
 router.put('/campaigns/:id/automation', setCampaignAutomation);
 router.post('/automation-ai/write', postAiWrite);
+router.post('/automation-ai/template-chat', postAiTemplateChat);
+router.post('/automation-ai/preview', postAiTemplatePreview);
 
 export default router;

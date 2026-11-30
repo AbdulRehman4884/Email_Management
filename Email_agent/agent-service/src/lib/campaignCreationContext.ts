@@ -97,6 +97,11 @@ export interface CampaignCreationState {
   subjectInstructions?: string;
   subjectAsked?: boolean;
   /**
+   * The purpose answer was a writing structure, not what the campaign is for: the agent asked once more and kept
+   * that text here (it still reaches the writer). A second answer without a purpose is accepted as it is.
+   */
+  purposeNotes?: string;
+  /**
    * The emails are written in the background (after the template is approved) while the user picks the sender and
    * the schedule; each one is saved to the draft campaign as soon as it is written.
    */

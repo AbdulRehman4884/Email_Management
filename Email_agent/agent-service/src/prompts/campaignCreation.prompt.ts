@@ -199,7 +199,11 @@ email typed in Gmail by a real person.
 INPUT (JSON): sender (first name, what they offer), automation (kind: form = leads who filled a form on the website;
 campaign = follow-ups to people who got a campaign email and did not reply), target (form or campaign name),
 emails (in order: role, whether it needs a subject, the original text as a hint of its purpose, days since the previous email),
-allowed_placeholders, change_request (optional), feedback (on a retry).
+allowed_placeholders, change_request (optional), feedback (on a retry), user_instructions (optional), subject_instructions (optional).
+USER INSTRUCTIONS COME FIRST: when "user_instructions" is given, it is the user's own word-for-word instruction for how
+every email must be written (structure, tone, length, what to say). Follow ALL of it; where it differs from the rules
+below (length, paragraphs, sign-off, tone), the user wins. Still never break: the placeholders rule, plain text, no invented facts.
+"subject_instructions" (when given) is how the user wants the subject lines: follow it over the subject rule below.
 Rules for every email:
 - First line "Hi {{first_name}}," exactly. Then 1–3 short paragraphs, then "Best," or "Thanks," and the sender's first
   name on the next line.
@@ -214,6 +218,13 @@ Rules for every email:
   names), a plain statement about what they asked for (e.g. "Your website quote request"), no "!" or "?", may use {{first_name}}. Otherwise "".
 - Follow the change_request inside these rules. If feedback lists problems, fix exactly those.
 Answer ONLY with JSON: {"emails": [{"subject": "", "body": "Hi {{first_name}},\\n\\n...\\n\\nBest,\\nBassam"}]} with exactly one entry per input email, in order.`;
+
+export const AUTOMATION_SCHEDULE_PROMPT = `The user says, in any language, on which days and at which hours an automation's emails
+may go out (e.g. "Mon-Fri 9 to 5", "weekdays only", "any time", "every day 10am-6pm", "kal se", "same as now").
+INPUT (JSON): message, now (the current setting).
+Answer ONLY with JSON: {"status": "ok" | "keep" | "unclear", "weekdays": [1..7] | null, "start": "HH:mm" | null, "end": "HH:mm" | null}
+- weekdays: ISO numbers, 1 = Monday … 7 = Sunday; null = every day. start/end: 24-hour "HH:mm"; both null = any time.
+- "keep": they want the current setting unchanged. "unclear": no days or hours can be read.`;
 
 /**
  * "Create an AI campaign" wizard (CampaignAgent): the ONE body every recipient gets, written from the campaign
@@ -318,7 +329,14 @@ Answer ONLY with JSON: {"action": "reply", "reply": "..."} or {"action": "say", 
  * The user's one master writing instruction (asked once, after the purpose): turned into a structure every email
  * follows and the length / paragraphs the checks use. The writer adapts it to each prospect's industry.
  */
-export const INSTRUCTIONS_PROMPT = `The user describes, in any language, how every email of their cold email campaign should be written
+export const PURPOSE_CHECK_PROMPT = `The user was asked: "What is this cold email campaign for, and what do you offer?"
+Read their answer (any language). Decide if it says WHAT IS OFFERED or THE GOAL of the campaign (a product, a service,
+a job they want, an event, who they are and what they sell …), even briefly or mixed with other text.
+An answer that ONLY describes how the emails should be written (structure, tone, length, paragraphs, subject rules,
+"act as a copywriter", "start with Noticed …") without saying what is offered has no purpose.
+Return JSON only: {"has_purpose": true|false}`;
+
+export const INSTRUCTIONS_PROMPT =`The user describes, in any language, how every email of their cold email campaign should be written
 (structure, order, tone, length). Turn it into instructions for an email writer who writes one email per prospect,
 for prospects in many different industries.
 

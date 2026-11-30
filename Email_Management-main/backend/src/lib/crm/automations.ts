@@ -26,6 +26,8 @@ import { countSendsTodayForSmtp, interpretSmtpDailyLimit } from '../dailySendQuo
 import { canAutoMove, type StageInfo } from './movePolicy.js';
 import { cancelPendingFollowUps, isFollowUpBlockedForRecipient } from './followUps.js';
 import { sendFollowUpOutbound } from '../sendFollowUp.js';
+import { htmlToPlainText } from '../htmlToPlainText.js';
+import { leadDetails, storedTemplate, writeDynamicEmail } from './automationAi.js';
 import { nextSendDelayMs } from '../dailySendWindow.js';
 import { nextAllowedSendDayLabel, parseSendWeekdaysJson } from '../weekdaySendSchedule.js';
 import {
@@ -152,6 +154,8 @@ interface LeadRow {
   stage_stop_follow_ups: boolean | null;
   suppressed: string | null;
   form_name: string | null;
+  /** The contact's other details (form answers …), read by the AI when an email has an AI template. */
+  custom_fields: unknown;
 }
 
 async function loadLead(run: Pick<RunRow, 'contact_id' | 'form_id'>): Promise<LeadRow | null> {
@@ -162,7 +166,8 @@ async function loadLead(run: Pick<RunRow, 'contact_id' | 'form_id'>): Promise<Le
             s.name AS stage_name, s.type AS stage_type, s.position AS stage_position,
             s.manual_only AS stage_manual_only, s.stop_follow_ups AS stage_stop_follow_ups,
             (SELECT sl.reason FROM suppression_list sl WHERE lower(sl.email) = lower(cc.email) LIMIT 1) AS suppressed,
-            (SELECT f.name FROM crm_forms f WHERE f.id = $2) AS form_name
+            (SELECT f.name FROM crm_forms f WHERE f.id = $2) AS form_name,
+            cc.custom_fields
        FROM crm_contacts cc
        LEFT JOIN crm_pipeline_stages s ON s.id = cc.stage_id
       WHERE cc.id = $1`,
@@ -302,7 +307,7 @@ async function emailStep(run: RunRow, auto: AutomationRow, lead: LeadRow, step: 
   }
   const fields = leadFields(lead);
   const inThread = !step.subject.trim() && run.thread_message_id != null;
-  const subject = step.subject.trim()
+  let subject = step.subject.trim()
     ? fillPlaceholders(step.subject, fields).slice(0, 255)
     : run.thread_subject
       ? replySubject(run.thread_subject)
@@ -311,7 +316,26 @@ async function emailStep(run: RunRow, auto: AutomationRow, lead: LeadRow, step: 
     await logEvent(run, 'skipped', 'Email skipped: it has no subject and no earlier email to reply to');
     return 'next';
   }
-  const text = fillPlaceholders(step.body, fields);
+  let text = fillPlaceholders(step.body, fields);
+  // An AI template: this lead's own email, written now (the template's text is sent if the AI cannot answer).
+  const template = storedTemplate(step.aiTemplate, step);
+  if (template) {
+    const own = !!step.subject.trim();
+    const ai = await writeDynamicEmail({
+      kind: 'form',
+      template,
+      needsSubject: own,
+      followUpNumber: run.emails_sent + 1,
+      firstEmail: '',
+      lead: { email: lead.email, name: lead.name, company: lead.company, fields: { ...leadDetails(lead.custom_fields), ...(lead.form_name ? { form: lead.form_name } : {}) } },
+    });
+    if (ai) {
+      text = ai.body;
+      if (own && ai.subject) subject = ai.subject.slice(0, 255);
+    } else {
+      await logEvent(run, 'note', 'The AI could not write this email, so the template text was sent');
+    }
+  }
   try {
     const messageId = await sendEmail({
       userId: run.user_id,
@@ -465,6 +489,42 @@ async function loadCampaignLead(run: RunRow): Promise<(CampaignLeadRow & { crmBl
   return { ...row, crmBlocked: await isFollowUpBlockedForRecipient(run.recipient_id!) };
 }
 
+/**
+ * The follow-up's text for this recipient: with an AI template, their own email written now from their row and the
+ * campaign email they got; otherwise (or when the AI cannot answer) the step's text.
+ */
+async function campaignFollowUpBody(run: RunRow, step: EmailStep): Promise<string> {
+  const template = storedTemplate(step.aiTemplate, step);
+  if (!template) return step.body;
+  const r = await dbPool.query<{ email: string; name: string | null; custom_fields: unknown; email_content: string | null }>(
+    `SELECT r.email, r.name, r.custom_fields, c.email_content FROM recipients r JOIN campaigns c ON c.id = r.campaign_id WHERE r.id = $1`,
+    [run.recipient_id]
+  );
+  const row = r.rows[0];
+  if (!row) return step.body;
+  const cf = leadDetails(row.custom_fields);
+  const raw = (() => {
+    try {
+      return (typeof row.custom_fields === 'string' ? JSON.parse(row.custom_fields) : row.custom_fields) as Record<string, unknown> | null;
+    } catch {
+      return null;
+    }
+  })();
+  // Their own first email (AI campaigns: ai_body) or the campaign's email.
+  const own = typeof raw?.ai_body === 'string' && raw.ai_body.trim() ? raw.ai_body : row.email_content ?? '';
+  const ai = await writeDynamicEmail({
+    kind: 'campaign',
+    template,
+    needsSubject: false,
+    followUpNumber: run.emails_sent + 1,
+    firstEmail: htmlToPlainText(own),
+    lead: { email: row.email, name: row.name, company: cf.company ?? cf.Company ?? cf['Company Name'] ?? null, fields: cf },
+  });
+  if (ai) return ai.body;
+  await logEvent(run, 'note', 'The AI could not write this follow-up, so the template text was sent');
+  return step.body;
+}
+
 /** A campaign follow-up: a reply in the campaign's thread from the campaign's account (Inbox + daily limit, like manual follow-ups). */
 async function campaignEmailStep(run: RunRow, auto: AutomationRow, lead: CampaignLeadRow, step: EmailStep): Promise<StepOutcome> {
   if (await heldForSendWindow(run, auto)) return 'pause';
@@ -483,7 +543,7 @@ async function campaignEmailStep(run: RunRow, auto: AutomationRow, lead: Campaig
     campaignId: run.campaign_id!,
     recipientId: run.recipient_id!,
     subject: '',
-    body: step.body,
+    body: await campaignFollowUpBody(run, step),
     followUpTemplateId: null,
     recordQuota: true,
   });

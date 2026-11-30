@@ -6,6 +6,7 @@ import { UpgradePrompt } from '../components/UpgradePrompt';
 import {
   crmApi,
   crmAutomationsApi,
+  type AutomationAiTemplate,
   settingsApi,
   apiErrorMessage,
   type AutomationCallResult,
@@ -84,42 +85,194 @@ function Section({ title, children, right }: { title: string; children: React.Re
   );
 }
 
-/** "Write with AI" for one email: the AI drafts the message; the user checks it and saves. */
-function AiWriteButton({ ai, kind, step, onChange }: {
-  ai: { automationId: number; followUpNumber: number; previous: string[] };
-  kind: AutomationKind;
+/** The step's AI template (stored as JSON text on the step), or null. */
+export function aiTemplateOf(step: { aiTemplate?: string; subject: string; body: string }): AutomationAiTemplate | null {
+  if (!step.aiTemplate?.trim()) return null;
+  try {
+    const t = JSON.parse(step.aiTemplate) as Partial<AutomationAiTemplate>;
+    if (t && typeof t.guide === 'string' && t.guide.trim()) return { guide: t.guide, subject: String(t.subject ?? step.subject), example: String(t.example ?? step.body) };
+  } catch {
+    /* a plain guide */
+  }
+  return { guide: step.aiTemplate, subject: step.subject, example: step.body };
+}
+
+type ChatLine = { role: 'user' | 'assistant'; content: string };
+
+/**
+ * "Write with AI": a dialog where the user and the AI finalize ONE template for this email. When the automation
+ * sends it, the AI writes every lead their own email from that template (backend automationAi.writeDynamicEmail).
+ */
+function AiTemplateDialog({ ai, needsSubject, step, wish, onClose, onUse }: {
+  ai: { automationId: number; followUpNumber: number };
+  needsSubject: boolean;
   step: Extract<AutomationResultStep, { type: 'email' }>;
-  onChange: (s: AutomationResultStep) => void;
+  wish: string;
+  onClose: () => void;
+  onUse: (t: AutomationAiTemplate) => void;
 }) {
-  const toast = useToast();
+  const [lines, setLines] = useState<ChatLine[]>([
+    {
+      role: 'assistant',
+      content: `How should email ${ai.followUpNumber} be? Tell me in your own words — what it should say, the tone, the length, what to mention. I'll make a template, and when it is sent I write every lead their own email from it.`,
+    },
+  ]);
+  const [template, setTemplate] = useState<AutomationAiTemplate | null>(aiTemplateOf(step));
+  const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
-  const [wish, setWish] = useState('');
-  const write = async () => {
-    if (step.body.trim() && !window.confirm('Replace this message with an AI draft?')) return;
+  const [error, setError] = useState<string | null>(null);
+  const [samples, setSamples] = useState<{ list: Array<{ to: string; subject: string; body: string; failed: boolean }>; sample: boolean } | null>(null);
+  const [previewing, setPreviewing] = useState(false);
+  const sentWish = React.useRef(false);
+
+  const send = async (message: string) => {
+    const content = message.trim();
+    if (!content || busy) return;
+    const history = [...lines, { role: 'user' as const, content }];
+    setLines(history);
+    setText('');
     setBusy(true);
+    setError(null);
     try {
-      const r = await crmAutomationsApi.aiWrite({ ...ai, instruction: wish.trim() || undefined });
-      onChange({ ...step, body: r.body, subject: kind === 'form' && !step.subject.trim() && r.subject ? r.subject : step.subject });
-      toast.success('AI draft added. Read it and change it if needed, then save.');
+      // The first line is the dialog's own greeting, not part of what the AI is told.
+      const r = await crmAutomationsApi.aiTemplateChat({ ...ai, needsSubject, messages: history.slice(1), current: template });
+      setLines([...history, { role: 'assistant', content: r.reply }]);
+      if (r.template) {
+        setTemplate(r.template);
+        setSamples(null);
+      }
     } catch (e) {
-      toast.error(apiErrorMessage(e, 'The AI could not write the email'));
+      setError(apiErrorMessage(e, 'The AI did not answer. Try again.'));
     } finally {
       setBusy(false);
     }
   };
+
+  // The wish typed next to the button starts the conversation.
+  useEffect(() => {
+    if (sentWish.current || !wish.trim()) return;
+    sentWish.current = true;
+    void send(wish);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const preview = async () => {
+    if (!template) return;
+    setPreviewing(true);
+    setError(null);
+    try {
+      const r = await crmAutomationsApi.aiTemplatePreview({ ...ai, needsSubject, template });
+      setSamples({ list: r.samples, sample: r.sample });
+    } catch (e) {
+      setError(apiErrorMessage(e, 'The samples could not be written. Try again.'));
+    } finally {
+      setPreviewing(false);
+    }
+  };
+
+  const box: React.CSSProperties = { border: '1px solid #e5e7eb', borderRadius: 8, padding: 10, background: '#f9fafb', whiteSpace: 'pre-wrap' };
   return (
-    <div className="flex items-center gap-2 flex-wrap mt-2">
-      <input
-        aria-label="Wish for the AI"
-        value={wish}
-        placeholder="Wish for the AI (optional), e.g. short and friendly"
-        onChange={(e) => setWish(e.target.value)}
-        style={{ ...smallControlStyle, flex: 1, minWidth: 180 }}
-      />
-      <Button size="sm" variant="secondary" isLoading={busy} onClick={() => void write()} leftIcon={<Sparkles className="w-3 h-3" />}>
-        Write with AI
-      </Button>
-    </div>
+    <Modal isOpen onClose={onClose} title={`Write email ${ai.followUpNumber} with AI`} size="lg">
+      <div className="space-y-3">
+        <div aria-label="Conversation with the AI" style={{ maxHeight: 260, overflowY: 'auto' }} className="space-y-2">
+          {lines.map((l, i) => (
+            <div key={i} className="text-sm" style={{ textAlign: l.role === 'user' ? 'right' : 'left' }}>
+              <span
+                style={{
+                  display: 'inline-block', maxWidth: '85%', padding: '6px 10px', borderRadius: 10, whiteSpace: 'pre-wrap', textAlign: 'left',
+                  background: l.role === 'user' ? '#111827' : '#f3f4f6', color: l.role === 'user' ? '#ffffff' : '#111827',
+                }}
+              >
+                {l.content}
+              </span>
+            </div>
+          ))}
+          {busy && <p className="text-xs text-gray-400">The AI is writing…</p>}
+        </div>
+
+        <div className="flex items-end gap-2">
+          <textarea
+            aria-label="Your message to the AI"
+            rows={2}
+            value={text}
+            placeholder={template ? 'Ask for a change, e.g. shorter, mention the free trial' : 'e.g. a short reminder that asks for a 15-minute call, friendly tone'}
+            onChange={(e) => setText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                void send(text);
+              }
+            }}
+            style={{ ...full, height: 'auto', padding: 8, flex: 1 }}
+          />
+          <Button size="sm" onClick={() => void send(text)} isLoading={busy} disabled={!text.trim()}>Send</Button>
+        </div>
+        {error && <p className="text-sm text-red-600">{error}</p>}
+
+        {template && (
+          <div className="space-y-2">
+            <span style={label}>Template</span>
+            <div style={box} className="text-sm" aria-label="Template rules">{template.guide}</div>
+            {needsSubject && template.subject && <p className="text-sm"><strong>Subject:</strong> {template.subject}</p>}
+            <span style={label}>Example</span>
+            <div style={box} className="text-sm" aria-label="Template example">{template.example}</div>
+            <div className="flex gap-2 flex-wrap">
+              <Button size="sm" variant="secondary" isLoading={previewing} onClick={() => void preview()}>Show samples for real leads</Button>
+              <Button size="sm" onClick={() => onUse(template)} leftIcon={<Sparkles className="w-3 h-3" />}>Use this template</Button>
+            </div>
+            {samples && (
+              <div className="space-y-2">
+                {samples.sample && <p className="text-xs text-gray-500">No lead yet — this sample is for a made-up lead.</p>}
+                {samples.list.map((s, i) => (
+                  <div key={i} style={box} className="text-sm">
+                    <div className="text-xs text-gray-500">To: {s.to}{s.subject ? ` · Subject: ${s.subject}` : ''}</div>
+                    {s.failed ? <em>The AI could not write this one; the example above would be sent.</em> : s.body}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </Modal>
+  );
+}
+
+/** "Write with AI": opens the dialog; the finalized template is put on the step (Save the automation to keep it). */
+export function AiWriteButton({ ai, kind, step, canThread, onChange }: {
+  ai: { automationId: number; followUpNumber: number; previous: string[] };
+  kind: AutomationKind;
+  step: Extract<AutomationResultStep, { type: 'email' }>;
+  canThread: boolean;
+  onChange: (s: AutomationResultStep) => void;
+}) {
+  const toast = useToast();
+  const [wish, setWish] = useState('');
+  const [open, setOpen] = useState(false);
+  // Its own subject: form emails that have one, or the first email (nothing to reply to yet).
+  const needsSubject = kind === 'form' && (step.subject.trim() !== '' || !canThread);
+  const use = (t: AutomationAiTemplate) => {
+    onChange({ ...step, aiTemplate: JSON.stringify(t), body: t.example, subject: needsSubject ? t.subject || step.subject : step.subject });
+    setOpen(false);
+    setWish('');
+    toast.success('Template added. Press Save — then the AI writes each lead their own email when it is sent.');
+  };
+  return (
+    <>
+      <div className="flex items-center gap-2 flex-wrap mt-2">
+        <input
+          aria-label="Wish for the AI"
+          value={wish}
+          placeholder="Wish for the AI (optional), e.g. short and friendly"
+          onChange={(e) => setWish(e.target.value)}
+          style={{ ...smallControlStyle, flex: 1, minWidth: 180 }}
+        />
+        <Button size="sm" variant="secondary" onClick={() => setOpen(true)} leftIcon={<Sparkles className="w-3 h-3" />}>
+          {step.aiTemplate ? 'Change AI template' : 'Write with AI'}
+        </Button>
+      </div>
+      {open && <AiTemplateDialog ai={{ automationId: ai.automationId, followUpNumber: ai.followUpNumber }} needsSubject={needsSubject} step={step} wish={wish} onClose={() => setOpen(false)} onUse={use} />}
+    </>
   );
 }
 
@@ -159,6 +312,25 @@ function StepEditor({ step, index, count, onChange, onMove, onRemove, lookups, c
               style={{ ...full, marginTop: 6 }}
             />
           )}
+          {step.aiTemplate && (
+            <div className="text-xs mt-2" style={{ border: '1px solid #c7d2fe', background: '#eef2ff', borderRadius: 8, padding: '8px 10px' }}>
+              <div className="flex items-center gap-2 flex-wrap">
+                <Sparkles className="w-3 h-3" />
+                <strong style={{ flex: 1 }}>The AI writes this email for each lead when it is sent, from your template.</strong>
+                <button
+                  type="button"
+                  className="text-indigo-700"
+                  onClick={() => {
+                    const { aiTemplate: _t, ...rest } = step;
+                    onChange(rest);
+                  }}
+                >
+                  Stop AI (send the text below)
+                </button>
+              </div>
+              <p className="mt-1 text-gray-600" style={{ whiteSpace: 'pre-wrap' }}>{aiTemplateOf(step)?.guide.slice(0, 300)}</p>
+            </div>
+          )}
           <textarea
             aria-label="Message"
             rows={4}
@@ -167,7 +339,8 @@ function StepEditor({ step, index, count, onChange, onMove, onRemove, lookups, c
             onChange={(e) => onChange({ ...step, body: e.target.value })}
             style={{ ...full, height: 'auto', padding: 8, marginTop: 6 }}
           />
-          {ai && <AiWriteButton ai={ai} kind={kind} step={step} onChange={onChange} />}
+          {step.aiTemplate && <p className="text-xs text-gray-400 mt-1">The text above is the example — it is sent as it is only if the AI cannot answer.</p>}
+          {ai && <AiWriteButton ai={ai} kind={kind} step={step} canThread={canThread} onChange={onChange} />}
         </>
       )}
       {step.type === 'wait' && (
@@ -554,7 +727,7 @@ export function CrmAutomationBuilder() {
   const threadBeforeCall = before.some((x) => x.type === 'email' && x.subject.trim() !== '');
   const setMain = (list: AutomationResultStep[], callStep: AutomationCallStep | null = call) => set({ steps: callStep ? [...list, callStep] : list });
 
-  const save = async () => {
+  const save = async (): Promise<boolean> => {
     setSaving(true);
     try {
       const a = await crmAutomationsApi.update(automation.id, s);
@@ -563,14 +736,17 @@ export function CrmAutomationBuilder() {
       setDirty(false);
       setErrors([]);
       toast.success('Automation saved');
+      return true;
     } catch (e) {
       const list = errorList(e, 'Could not save the automation');
       setErrors(list);
       toast.error(list[0]!);
+      return false;
     } finally {
       setSaving(false);
     }
   };
+
 
   const inUse = automation.counts.running + automation.counts.waitingCall;
 

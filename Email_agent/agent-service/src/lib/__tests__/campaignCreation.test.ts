@@ -21,6 +21,7 @@ import { isBlockedPage, jobKey, loadJob, saveJob, startWhenWritten, writeEmail, 
 import {
   COLUMN_READER_PROMPT,
   INSTRUCTIONS_PROMPT,
+  PURPOSE_CHECK_PROMPT,
   EMAIL_REWRITE_PROMPT,
   EMAIL_WRITER_PROMPT,
   FOLLOWUP_WRITER_PROMPT,
@@ -617,6 +618,34 @@ describe("chat campaign creation flow", () => {
     const email = await writeEmail(recipient, job, { userId: "u1", rawToken: "t" } as never);
     expect(email).toMatchObject({ error: "no usable fact (the row only has an email address)", body: "" });
     expect(mockCompleteJson).toHaveBeenCalledTimes(1);
+  });
+
+  it("purpose answered with only a writing structure: asked once more; a second answer without a purpose is accepted", async () => {
+    const STRUCTURE = "Write one paragraph, start with Noticed, then the problem, our solution and the value. End with Worth a quick chat?";
+    mockCompleteJson.mockImplementation(async (system: string, user: string) =>
+      system === PURPOSE_CHECK_PROMPT ? { has_purpose: /we build|we offer/i.test((JSON.parse(user) as { answer: string }).answer) } : {},
+    );
+    const at = () => ({ step: "purpose" as const, name: "X", atIso: new Date().toISOString() });
+
+    // 1st: only structure → asked once, the text kept.
+    let p = await handleCampaignCreation(state({ userMessage: STRUCTURE, campaignCreation: at() }));
+    expect(p.campaignCreation).toMatchObject({ step: "purpose", purposeNotes: STRUCTURE });
+    expect(message(p)).toMatch(/what is this campaign for, and what do you offer/);
+
+    // 2nd: the purpose → both kept, on to the instructions.
+    const after = await handleCampaignCreation(state({ userMessage: "We build custom AI automation for small businesses", campaignCreation: p.campaignCreation }));
+    expect(after.campaignCreation?.step).toBe("instructions");
+    expect(after.campaignCreation?.purpose).toContain("We build custom AI automation");
+    expect(after.campaignCreation?.purpose).toContain(STRUCTURE);
+
+    // Or the 2nd is again no purpose: not asked a third time, the user's text is used.
+    p = await handleCampaignCreation(state({ userMessage: "just follow my structure please, keep it short", campaignCreation: p.campaignCreation }));
+    expect(p.campaignCreation?.step).toBe("instructions");
+    expect(p.campaignCreation?.purpose).toContain(STRUCTURE);
+
+    // A real purpose the first time: no extra question.
+    p = await handleCampaignCreation(state({ userMessage: "We offer AI automation to recruitment agencies", campaignCreation: at() }));
+    expect(p.campaignCreation?.step).toBe("instructions");
   });
 
   it("a file with only email addresses is sent back with what to fix; nothing is written", async () => {

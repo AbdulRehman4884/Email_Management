@@ -75,7 +75,7 @@ export const AUTOMATION_TOOLS = [
   ),
   define(
     TOOL_NAMES.UPDATE_AUTOMATION,
-    "Changes an automation: name, on/off (isActive), email account(s) (smtpSettingsId or smtpSettingIds), steps. What is not sent keeps its value.",
+    "Changes an automation: name, on/off (isActive), email account(s) (smtpSettingsId or smtpSettingIds), steps, when emails may go out (sendWeekdays, dailySendWindowStart/End). What is not sent keeps its value.",
     z.object({
       automationId: id("automationId"),
       name: z.string().min(1).max(255).optional(),
@@ -84,6 +84,11 @@ export const AUTOMATION_TOOLS = [
       /** Form automations: several email accounts; each new lead gets one (the first = smtpSettingsId). */
       smtpSettingIds: z.array(id("smtpSettingIds")).min(1).max(50).optional(),
       steps: z.array(step).max(20).optional(),
+      /** ISO weekdays 1–7 (Mon–Sun) when emails may go out; null = any day. */
+      sendWeekdays: z.array(z.number().int().min(1).max(7)).min(1).max(7).nullable().optional(),
+      /** Daily window HH:mm; both null = any time. */
+      dailySendWindowStart: z.string().regex(/^\d{2}:\d{2}(:\d{2})?$/).nullable().optional(),
+      dailySendWindowEnd: z.string().regex(/^\d{2}:\d{2}(:\d{2})?$/).nullable().optional(),
     }),
     ({ automationId, ...rest }, c) => api(c).automationRequest("PATCH", `/crm/automations/${automationId}`, { data: rest }),
   ),

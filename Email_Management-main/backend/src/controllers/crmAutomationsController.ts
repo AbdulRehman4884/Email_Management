@@ -26,7 +26,7 @@ import { dbPool } from '../lib/db.js';
 import { allSteps, automationSmtpIds, CALL_RESULTS, kindOf, storedSteps, validateAutomationInput, type CallResult, type CleanAutomation } from '../lib/crm/automationSteps.js';
 import { applyCallResult, automationTablesReady, sendNow, stopRunByUser } from '../lib/crm/automations.js';
 import { AUTOMATION_TEMPLATES, findTemplate, templateOutline, templateSteps, type StageLookup } from '../lib/crm/automationTemplates.js';
-import { writeFollowUpWithAi } from '../lib/crm/automationAi.js';
+import { leadDetails, templateChat, writeDynamicEmail, writeFollowUpWithAi, type AiTemplate } from '../lib/crm/automationAi.js';
 import { htmlToPlainText } from '../lib/htmlToPlainText.js';
 import { parseSendWeekdaysJson } from '../lib/weekdaySendSchedule.js';
 
@@ -517,4 +517,106 @@ export const postAiWrite = handle(async (req, res) => {
   const r = await writeFollowUpWithAi(userId, { kind, followUpNumber, context, previous, instruction: String(body.instruction ?? '') });
   if (!r.ok) throw new HttpError(r.status, r.error);
   res.json({ subject: r.subject, body: r.body });
+});
+
+/** The campaign email a campaign automation follows up on (its newest campaign), for the AI. */
+async function firstCampaignEmail(userId: number, automationId: number): Promise<{ campaignId: number; text: string } | null> {
+  const c = await dbPool.query<{ id: number; subject: string; email_content: string }>(
+    `SELECT c.id, c.subject, c.email_content FROM crm_campaign_automations ca JOIN campaigns c ON c.id = ca.campaign_id
+      WHERE ca.automation_id = $1 AND ca.user_id = $2 ORDER BY c.id DESC LIMIT 1`,
+    [automationId, userId]
+  );
+  const first = c.rows[0];
+  return first ? { campaignId: first.id, text: `Subject: ${first.subject}
+
+${htmlToPlainText(first.email_content ?? '')}` } : null;
+}
+
+const readAiTemplate = (v: unknown): AiTemplate | null => {
+  if (!v || typeof v !== 'object') return null;
+  const t = v as Record<string, unknown>;
+  const guide = String(t.guide ?? '').trim().slice(0, 4000);
+  const example = String(t.example ?? '').trim().slice(0, 10_000);
+  return guide && example ? { guide, subject: String(t.subject ?? '').trim().slice(0, 255), example } : null;
+};
+
+/**
+ * POST /crm/automation-ai/template-chat — { automationId, followUpNumber, needsSubject, messages: [{role, content}], current? }.
+ * One turn of the builder's "Write with AI" dialog: the AI asks / proposes the template for one email.
+ * Returns { reply, template }; nothing is saved (the builder saves the template on the step).
+ */
+export const postAiTemplateChat = handle(async (req, res) => {
+  const userId = userIdOf(req);
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const automationId = Number(body.automationId);
+  if (!Number.isInteger(automationId) || automationId < 1) throw new HttpError(400, 'Invalid automation id');
+  const automation = await readAutomation(userId, automationId);
+  const kind = kindOf(automation.kind);
+  const history = (Array.isArray(body.messages) ? body.messages : [])
+    .slice(-30)
+    .map((m) => (m && typeof m === 'object' ? (m as Record<string, unknown>) : {}))
+    .filter((m) => (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string' && m.content.trim())
+    .map((m) => ({ role: m.role as 'user' | 'assistant', content: String(m.content).slice(0, 4000) }));
+  if (!history.some((m) => m.role === 'user')) throw new HttpError(400, 'Write how this email should be');
+  const context = kind === 'campaign' ? (await firstCampaignEmail(userId, automationId))?.text ?? '' : String(body.context ?? '').slice(0, 3000);
+  const r = await templateChat(userId, {
+    kind,
+    followUpNumber: Math.min(20, Math.max(1, Math.floor(Number(body.followUpNumber) || 1))),
+    needsSubject: body.needsSubject === true,
+    context,
+    current: readAiTemplate(body.current),
+    history,
+  });
+  if (!r.ok) throw new HttpError(r.status, r.error);
+  res.json({ reply: r.reply, template: r.template });
+});
+
+/**
+ * POST /crm/automation-ai/preview — { automationId, template, needsSubject, followUpNumber }.
+ * The emails the AI would write from this template for up to 2 real leads (the campaign's recipients, or the
+ * automation's form leads), with the same writer that runs when the emails are sent. Nothing is sent or saved.
+ */
+export const postAiTemplatePreview = handle(async (req, res) => {
+  const userId = userIdOf(req);
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const automationId = Number(body.automationId);
+  if (!Number.isInteger(automationId) || automationId < 1) throw new HttpError(400, 'Invalid automation id');
+  const automation = await readAutomation(userId, automationId);
+  const kind = kindOf(automation.kind);
+  const template = readAiTemplate(body.template);
+  if (!template) throw new HttpError(400, 'Finalize a template first');
+  const needsSubject = body.needsSubject === true;
+  const followUpNumber = Math.min(20, Math.max(1, Math.floor(Number(body.followUpNumber) || 1)));
+
+  type Lead = { email: string; name: string | null; custom_fields: unknown; company?: string | null; first?: string };
+  let leads: Lead[] = [];
+  let firstEmail = '';
+  if (kind === 'campaign') {
+    const first = await firstCampaignEmail(userId, automationId);
+    if (first) {
+      firstEmail = first.text;
+      leads = (
+        await dbPool.query<Lead>(`SELECT email, name, custom_fields FROM recipients WHERE campaign_id = $1 ORDER BY id LIMIT 2`, [first.campaignId])
+      ).rows;
+    }
+  } else {
+    leads = (
+      await dbPool.query<Lead>(
+        `SELECT cc.email, cc.name, cc.company, cc.custom_fields FROM crm_automation_runs r JOIN crm_contacts cc ON cc.id = r.contact_id
+          WHERE r.automation_id = $1 AND r.user_id = $2 ORDER BY r.id DESC LIMIT 2`,
+        [automationId, userId]
+      )
+    ).rows;
+  }
+  const sample = leads.length === 0;
+  if (sample) leads = [{ email: 'sara@example.com', name: 'Sara Khan', company: 'Example Co', custom_fields: {} }];
+
+  const samples = [];
+  for (const l of leads) {
+    const fields = leadDetails(l.custom_fields);
+    const company = l.company ?? fields.company ?? fields.Company ?? fields['Company Name'] ?? null;
+    const written = await writeDynamicEmail({ kind, template, needsSubject, followUpNumber, firstEmail, lead: { email: l.email, name: l.name, company, fields } });
+    samples.push({ to: l.name ? `${l.name} <${l.email}>` : l.email, subject: written?.subject ?? '', body: written?.body ?? '', failed: !written });
+  }
+  res.json({ samples, sample });
 });
