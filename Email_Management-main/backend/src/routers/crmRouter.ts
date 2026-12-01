@@ -42,6 +42,7 @@ import { moveContactStage, getSummary, exportContactsCsv } from '../controllers/
 import { listSites, createSite, updateSite, deleteSite } from '../controllers/crmSitesController.js';
 import { listForms, getForm, createForm, updateForm, deleteForm, listSubmissions, exportSubmissionsCsv } from '../controllers/crmFormsController.js';
 import { webTablesReady } from '../lib/crm/webTracking.js';
+import { getContactContext, createContactScriptCompany } from '../controllers/crmLeadContextController.js';
 import {
   listAutomationTemplates,
   listAutomations,
@@ -102,6 +103,8 @@ router.get('/contacts', listContacts);
 router.get('/contacts/export', exportContactsCsv); // step 8, before /contacts/:id
 router.post('/contacts/bulk', bulkUpdateContacts); // before /contacts/:id
 router.get('/contacts/:id', getContact); // /contacts/lookup is declared above
+router.get('/contacts/:id/context', getContactContext); // lead context pass-through: fields for scripts / first lines / AI
+router.post('/contacts/:id/script-company', createContactScriptCompany); // "Write script" for this lead
 router.post('/contacts/:id/tags/:tagId', addContactTag);
 router.delete('/contacts/:id/tags/:tagId', removeContactTag);
 

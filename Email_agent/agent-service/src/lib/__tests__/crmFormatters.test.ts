@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { CRM_PLAN_MESSAGE, formatCrmResult, hoursText } from "../crmFormatters.js";
+import { CRM_PLAN_MESSAGE, formatCrmResult, hoursText, leadAboutLines } from "../crmFormatters.js";
 import type { McpToolResult } from "../../types/mcp.js";
 
 const ok = (data: unknown): McpToolResult => ({ data: { success: true, data }, isToolError: false, rawContent: [] });
@@ -150,5 +150,26 @@ describe("hoursText", () => {
     expect(hoursText(0.4)).toBe("under 1h");
     expect(hoursText(30)).toBe("30h");
     expect(hoursText(72)).toBe("3 days");
+  });
+});
+
+describe("lead context pass-through (CRM lead answer)", () => {
+  it("lists what the Lead Finder told the CRM, skipping empty and unknown fields", () => {
+    const lines = leadAboutLines({ industry: "AI", role: "CTO", website_insight: "We build  ML\npipelines", lead_score: "90", city: "" });
+    expect(lines).toEqual(["- Industry: AI", "- Contact role: CTO", "- What they do: We build ML pipelines"]);
+    expect(leadAboutLines(undefined)).toEqual([]);
+  });
+
+  it("shows an \"About this lead\" block in the get_crm_contact answer", () => {
+    const result = ok({
+      detail: {
+        contact: { email: "ali@abc.com", name: "Ali Khan", company: "ABC Tech", customFields: { industry: "AI", website_insight: "ML pipelines" } },
+        campaigns: [], replies: [], history: [],
+      },
+    });
+    const out = parse(formatCrmResult("crm_lead_details", "get_crm_contact", result));
+    expect(out.message).toContain("**About this lead**");
+    expect(out.message).toContain("- Industry: AI");
+    expect(out.message).toContain("- What they do: ML pipelines");
   });
 });
