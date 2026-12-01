@@ -938,6 +938,11 @@ export const crmApi = {
       responseType: 'blob',
     })).data as Blob,
   getContact: async (id: number): Promise<CrmContactDetail> => (await api.get(`/crm/contacts/${id}`)).data,
+  /** Lead context pass-through: what the CRM knows about this lead and which {{placeholders}} it fills. */
+  getContactContext: async (id: number): Promise<CrmContactContext> => (await api.get(`/crm/contacts/${id}/context`)).data,
+  /** Puts the lead on the Scripts page with all its context, ready for "Write script". */
+  createContactScriptCompany: async (id: number): Promise<{ companyId: number; fileId: number; created: boolean }> =>
+    (await api.post(`/crm/contacts/${id}/script-company`)).data,
   addContactTag: async (contactId: number, tagId: number) => (await api.post(`/crm/contacts/${contactId}/tags/${tagId}`)).data,
   removeContactTag: async (contactId: number, tagId: number) => (await api.delete(`/crm/contacts/${contactId}/tags/${tagId}`)).data,
   // ── Step 6: needs-reply reminders ──
@@ -1220,6 +1225,17 @@ export interface CrmContact {
   updatedAt: string;
   tags: CrmTag[];
 }
+export interface CrmContactContext {
+  contactId: number;
+  company: string;
+  website: string | null;
+  /** The details the script AI is given (most useful first). */
+  fields: Record<string, string>;
+  placeholders: Array<{ key: string; label: string; value: string }>;
+  canWriteScript: boolean;
+  cannotWriteReason: string | null;
+}
+
 export interface CrmContactDetail {
   contact: CrmContact & {
     customFields: Record<string, string>;

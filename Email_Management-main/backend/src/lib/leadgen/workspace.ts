@@ -5,6 +5,7 @@
 import { dbPool } from '../db.js';
 import { ensureDefaultPipeline } from '../crm/pipelines.js';
 import { inTransaction } from './resolve.js';
+import { buildLeadContext } from './leadContext.js';
 import type { LeadDto, LeadListDto, LeadListParams, LeadStatus, ScoreTier, AddToCampaignResult, SaveToCrmResult } from './types.js';
 
 const MAX_PAGE = 100;
@@ -177,13 +178,67 @@ interface ExportLead {
   phone: string | null;
   website_url: string | null;
   city: string | null;
+  // Everything else the Lead Finder knows (lead context pass-through: CRM, campaign recipients, scripts, AI).
+  region: string | null;
+  country_code: string | null;
+  category: string | null;
+  industry: string | null;
+  description: string | null;
+  site_topics: string[] | null;
+  tech_stack: string[] | null;
+  hiring_signals: Record<string, unknown> | null;
+  employee_range: string | null;
+  founded_year: number | null;
+  company_linkedin: string | null;
+  person_title: string | null;
+  person_seniority: string | null;
+  person_linkedin: string | null;
+  decision_maker: string | null;
+  decision_maker_title: string | null;
+  fit_score: number | null;
+  score_tier: string | null;
+}
+
+/** Flat context fields of one lead (industry, role, website insight, tech stack...). */
+function contextOf(l: ExportLead) {
+  const personIsMailOwner = !!l.person;
+  return buildLeadContext({
+    company: l.company,
+    person: l.person,
+    personTitle: personIsMailOwner ? l.person_title : null,
+    personSeniority: l.person_seniority,
+    personLinkedin: l.person_linkedin,
+    // The email belongs to the company (info@...): still tell the AI who decides there.
+    decisionMaker: !personIsMailOwner && l.decision_maker ? `${l.decision_maker}${l.decision_maker_title ? ` (${l.decision_maker_title})` : ''}` : null,
+    phone: l.phone,
+    websiteUrl: l.website_url,
+    city: l.city,
+    region: l.region,
+    countryCode: l.country_code,
+    category: l.category,
+    industry: l.industry,
+    description: l.description,
+    siteTopics: l.site_topics,
+    techStack: l.tech_stack,
+    hiringSignals: l.hiring_signals,
+    employeeRange: l.employee_range,
+    foundedYear: l.founded_year,
+    companyLinkedin: l.company_linkedin,
+    fitScore: l.fit_score,
+    scoreTier: l.score_tier,
+  });
 }
 
 async function leadsWithEmail(userId: number, leadIds: number[]): Promise<ExportLead[]> {
   const r = await dbPool.query<ExportLead>(
     `SELECT w.id, w.status, e.value_normalized AS email, e.mx_valid, c.name AS company, dm.full_name AS person,
             (SELECT value_normalized FROM contact_points WHERE company_id = c.id AND type = 'phone' LIMIT 1) AS phone,
-            c.website_url, c.city
+            c.website_url, c.city, c.region, c.country_code, c.category, c.industry, c.description, c.site_topics, c.tech_stack,
+            c.hiring_signals, c.employee_range, c.founded_year,
+            (SELECT url FROM social_profiles WHERE company_id = c.id AND platform = 'linkedin' LIMIT 1) AS company_linkedin,
+            dm.title AS person_title, dm.seniority AS person_seniority, dm.linkedin_url AS person_linkedin,
+            bdm.full_name AS decision_maker, bdm.title AS decision_maker_title,
+            w.fit_score, w.score_tier
        FROM workspace_leads w
        JOIN companies c ON c.id = w.company_id AND c.deleted_at IS NULL
        LEFT JOIN LATERAL (
@@ -193,6 +248,11 @@ async function leadsWithEmail(userId: number, leadIds: number[]): Promise<Export
                  OR cp.person_id IN (SELECT p.id FROM people p WHERE p.current_company_id = w.company_id AND p.deleted_at IS NULL))
           ORDER BY (cp.person_id IS NOT NULL) DESC, (cp.label = 'direct') DESC, cp.mx_valid DESC NULLS LAST, cp.id LIMIT 1) e ON true
        LEFT JOIN people dm ON dm.id = e.person_id
+       LEFT JOIN LATERAL (
+         SELECT p.full_name, p.title FROM people p
+          WHERE p.current_company_id = c.id AND p.deleted_at IS NULL
+          ORDER BY CASE p.seniority WHEN 'owner' THEN 0 WHEN 'c_level' THEN 1 WHEN 'director' THEN 2 WHEN 'manager' THEN 3 ELSE 4 END, p.confidence DESC
+          LIMIT 1) bdm ON true
       WHERE w.user_id = $1 AND w.id = ANY($2) AND w.status <> 'rejected'`,
     [userId, leadIds]
   );
@@ -239,7 +299,8 @@ export async function saveLeadsToCrm(userId: number, leadIds: number[]): Promise
         out.skippedSuppressed++;
         continue;
       }
-      const fields = Object.fromEntries(Object.entries({ source: 'lead_finder', phone: l.phone, website: l.website_url, city: l.city }).filter(([, v]) => v)) as Record<string, string>;
+      // Lead context pass-through: not only phone/website/city, but industry, role, what the website says, tech stack...
+      const fields = contextOf(l);
       const up = await c.query<{ id: number; inserted: boolean }>(
         `INSERT INTO crm_contacts (user_id, email, name, company, custom_fields, pipeline_id, stage_id, stage_entered_at)
          VALUES ($1, $2, left($3, 255), left($4, 255), $5::jsonb, $6, $7, CASE WHEN $7::int IS NULL THEN NULL ELSE now() END)
@@ -270,6 +331,8 @@ export async function saveLeadsToCrm(userId: number, leadIds: number[]): Promise
   return out;
 }
 
+const NOT_PLACEHOLDERS = new Set(['source', 'lead_score', 'lead_tier', 'company_linkedin', 'person_linkedin']);
+
 export class CampaignNotEditableError extends Error {
   constructor(readonly status: string | null) {
     super(status === null ? 'Campaign not found' : `Leads can only be added to draft or paused campaigns (this one is ${status})`);
@@ -289,6 +352,8 @@ export async function addLeadsToCampaign(userId: number, leadIds: number[], camp
   await inTransaction(async (c) => {
     await c.query(`SELECT id FROM campaigns WHERE id = $1 FOR UPDATE`, [campaignId]);
     const existing = new Set((await c.query<{ e: string }>(`SELECT lower(email) AS e FROM recipients WHERE campaign_id = $1`, [campaignId])).rows.map((r) => r.e));
+    // Columns the added leads really carry: they become placeholders in the campaign editor.
+    const addedColumns = new Set<string>();
     for (const l of leads) {
       if (!l.email || l.mx_valid !== true) {
         out.skippedNoEmail++;
@@ -303,7 +368,9 @@ export async function addLeadsToCampaign(userId: number, leadIds: number[], camp
         continue;
       }
       existing.add(l.email);
-      const fields = Object.fromEntries(Object.entries({ company: l.company, city: l.city, website: l.website_url, phone: l.phone }).filter(([, v]) => v));
+      // Same context as the CRM: {{industry}}, {{role}}, {{website_insight}} work in the email, and the AI first line sees the job title.
+      const fields = { company: l.company, ...contextOf(l) };
+      for (const k of Object.keys(fields)) addedColumns.add(k);
       await c.query(
         `INSERT INTO recipients (campaign_id, email, name, custom_fields, status) VALUES ($1, $2, left($3, 100), $4, 'pending')`,
         [campaignId, l.email, l.person ?? l.company, JSON.stringify(fields)]
@@ -318,7 +385,9 @@ export async function addLeadsToCampaign(userId: number, leadIds: number[], camp
       } catch {
         cols = [];
       }
-      const merged = [...new Set([...cols, 'company', 'city', 'website', 'phone'])];
+      // Internal bookkeeping fields (source, score, profile links) are not email placeholders.
+      const placeholders = [...addedColumns].filter((k) => !NOT_PLACEHOLDERS.has(k));
+      const merged = [...new Set([...cols, 'company', 'city', 'website', 'phone', ...placeholders])];
       await c.query(
         `UPDATE campaigns SET reciept_count = reciept_count + $2, available_columns = $3, updated_at = now() WHERE id = $1`,
         [campaignId, out.added, JSON.stringify(merged)]

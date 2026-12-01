@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
-import { ArrowRight, Loader2, Mail, Reply, X } from 'lucide-react';
-import { crmApi, repliesApi, apiErrorMessage, type CrmContactDetail, type CrmStage, type CrmTag } from '../../lib/api';
+import { Link, useNavigate } from 'react-router-dom';
+import { ArrowRight, FileText, Loader2, Mail, Reply, X } from 'lucide-react';
+import { crmApi, repliesApi, apiErrorMessage, type CrmContactContext, type CrmContactDetail, type CrmStage, type CrmTag } from '../../lib/api';
 import type { ReplyLabel } from '../../lib/replyLabels';
 import { ContactTimeline } from './ContactTimeline';
 import { useToast } from '../ui';
@@ -27,7 +27,11 @@ const REASON: Record<string, string> = { created: 'Lead created', rule: 'Moved b
 /** Lead details on the right side: latest reply color, stage, tags, campaigns, replies, history. */
 export function ContactDrawer({ contactId, tags, onCreateTag, onClose, onChanged }: ContactDrawerProps) {
   const toast = useToast();
+  const navigate = useNavigate();
   const [detail, setDetail] = useState<CrmContactDetail | null>(null);
+  // Lead context pass-through: what the CRM knows about this lead (industry, role, website insight...).
+  const [leadContext, setLeadContext] = useState<CrmContactContext | null>(null);
+  const [writingScript, setWritingScript] = useState(false);
   const [stages, setStages] = useState<CrmStage[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [moving, setMoving] = useState(false);
@@ -47,8 +51,11 @@ export function ContactDrawer({ contactId, tags, onCreateTag, onClose, onChanged
 
   useEffect(() => {
     setDetail(null);
+    setLeadContext(null);
     void load();
-  }, [load]);
+    // The context panel is extra: if it cannot load, the rest of the drawer still works.
+    crmApi.getContactContext(contactId).then(setLeadContext).catch(() => setLeadContext(null));
+  }, [load, contactId]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -90,6 +97,19 @@ export function ContactDrawer({ contactId, tags, onCreateTag, onClose, onChanged
     }
   };
   const latestInbound = detail?.replies.find((r) => r.direction !== 'outbound') ?? null;
+
+  // CRM -> Scripts: the lead (with all its details) lands on the Scripts page, ready for cold email / call / LinkedIn.
+  const writeScript = async () => {
+    setWritingScript(true);
+    try {
+      const r = await crmApi.createContactScriptCompany(contactId);
+      navigate(`/scripts/companies/${r.companyId}`);
+    } catch (e) {
+      toast.error(apiErrorMessage(e, 'Could not open the script for this lead'));
+    } finally {
+      setWritingScript(false);
+    }
+  };
 
   const moveTo = async (stageId: number) => {
     setMoving(true);
@@ -162,6 +182,44 @@ export function ContactDrawer({ contactId, tags, onCreateTag, onClose, onChanged
                 <section>
                   <h4 style={sectionTitle}>Source</h4>
                   <p className="text-sm text-gray-900">{detail.source.label}</p>
+                </section>
+              )}
+
+              {leadContext && Object.keys(leadContext.fields).length > 0 && (
+                <section>
+                  <h4 style={sectionTitle}>About this lead</h4>
+                  <div className="text-xs text-gray-600" style={{ display: 'grid', gridTemplateColumns: 'auto 1fr', gap: '4px 12px' }}>
+                    {Object.entries(leadContext.fields).map(([k, v]) => (
+                      <React.Fragment key={k}>
+                        <span className="text-gray-400" style={{ textTransform: 'capitalize' }}>{k.replace(/_/g, ' ')}</span>
+                        <span style={{ overflowWrap: 'anywhere' }}>{v}</span>
+                      </React.Fragment>
+                    ))}
+                  </div>
+                  <p className="text-xs text-gray-400" style={{ marginTop: 6 }}>
+                    In a campaign email you can use these as placeholders, for example {'{{industry}}'} or {'{{role}}'}.
+                  </p>
+                </section>
+              )}
+
+              {leadContext && (
+                <section>
+                  <button
+                    type="button"
+                    onClick={() => void writeScript()}
+                    disabled={writingScript || !leadContext.canWriteScript}
+                    title={leadContext.cannotWriteReason ?? 'Write a cold email, cold call or LinkedIn script for this lead from its details'}
+                    className="rounded-lg text-sm font-medium"
+                    style={{
+                      display: 'inline-flex', alignItems: 'center', gap: 6, padding: '8px 12px',
+                      background: 'var(--crm-accent, #111827)', color: 'var(--crm-accent-text, #fff)',
+                      opacity: writingScript || !leadContext.canWriteScript ? 0.55 : 1,
+                      cursor: writingScript || !leadContext.canWriteScript ? 'not-allowed' : 'pointer',
+                    }}
+                  >
+                    {writingScript ? <Loader2 className="animate-spin" size={14} /> : <FileText size={14} />} Write script for this lead
+                  </button>
+                  {leadContext.cannotWriteReason && <p className="text-xs text-gray-400" style={{ marginTop: 4 }}>{leadContext.cannotWriteReason}</p>}
                 </section>
               )}
 

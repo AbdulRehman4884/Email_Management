@@ -253,6 +253,33 @@ function formatFilteredLeads(d: Obj): string {
 
 // ── One lead ─────────────────────────────────────────────────────────────────
 
+/**
+ * Lead context pass-through: what the Lead Finder / CSV import told the CRM about this lead (industry, role, what the
+ * website says...). Shown in the lead answer, so the AI that writes the reply or an email for this lead has it too.
+ */
+const LEAD_ABOUT_FIELDS: Array<[key: string, label: string]> = [
+  ["industry", "Industry"],
+  ["role", "Contact role"],
+  ["decision_maker", "Decision maker"],
+  ["website_insight", "What they do"],
+  ["tech_stack", "Tech used"],
+  ["hiring", "Hiring"],
+  ["employees", "Size"],
+  ["city", "City"],
+  ["country", "Country"],
+  ["website", "Website"],
+];
+
+export function leadAboutLines(customFields: unknown): string[] {
+  const f = obj(customFields);
+  const lines: string[] = [];
+  for (const [key, label] of LEAD_ABOUT_FIELDS) {
+    const v = str(f[key]);
+    if (v) lines.push(`- ${label}: ${v.replace(/\s+/g, " ").slice(0, 280)}`);
+  }
+  return lines;
+}
+
 function formatLead(d: Obj): string {
   const detail = obj(d.detail);
   const matches = arr(d.matches);
@@ -283,6 +310,9 @@ function formatLead(d: Obj): string {
   const tags = arr(c.tags);
   if (tags.length) lines.push(`- Tags: ${tags.map((t) => t.name).join(", ")}`);
   lines.push(`- Opens: ${num(c.openCount) ?? 0} · Campaigns: ${num(c.campaignCount) ?? arr(detail.campaigns).length}`);
+
+  const about = leadAboutLines(c.customFields);
+  if (about.length) lines.push("", "**About this lead**", ...about);
 
   const events = arr(obj(detail.score).events).slice(0, 5);
   if (events.length) {
